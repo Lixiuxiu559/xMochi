@@ -1,0 +1,18 @@
+# Internal planning and requirement documents
+/docs/requirements/
+
+# Local xMochi project state and configuration
+.xmochi/
+
+# Build outputs
+/xmochi
+/xmochi.exe
+/dist/
+/out/
+*.test
+coverage.out
+
+# Temporary files and logs
+*.log
+*.tmp
+.DS_Store

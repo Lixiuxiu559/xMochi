@@ -1,0 +1,235 @@
+# xMochi（墨尺）本地 MVP
+
+[English](README.en.md) | 简体中文
+
+`xmochi` 是一个独立的 Go 命令行工具，用于读取项目内的检查配置、按受信入口执行原生工具、核验 `json-v1` 证据，并按规则版本与稳定身份做历史归属判定。首版仅实现本地离线能力：不建设服务端、不安装分析器、不联网探测或上传，也不会写入正式基线。
+
+## 安装
+
+> **首个 GitHub Release 发布前，在线安装不可用。** 安装脚本已随源码提供，但在首个正式 Release（非 draft、非 prerelease）及其预编译制品和 `checksums.txt` 发布之前，脚本会明确提示没有可用 Release/资产并以非零状态退出；不会降级下载不可信内容，也不会改动既有安装。
+
+### 用户安装（无需安装 Go）
+
+用户安装的唯一方式是从仓库根运行一键脚本，脚本从 `Lixiuxiu559/xMochi` 的 GitHub Releases 下载**最新正式 Release** 中匹配当前平台/架构的预编译制品和 `checksums.txt`，校验 SHA-256 后安装到用户目录（无需管理员/root 权限）：
+
+- macOS / Linux：`./install.sh`（需要系统提供 `sh`、`curl` 或 `wget`、`tar`、`sha256sum` 或 `shasum`、`mktemp`）
+- Windows：`.\install.ps1`（PowerShell 5.1+）
+
+默认从 `https://github.com/Lixiuxiu559/xMochi/releases/latest/download` 下载 `<asset>` 与 `checksums.txt`。默认安装位置：
+
+- macOS / Linux：`$HOME/.local/bin/xmochi`（可用 `XMOCHI_INSTALL_DIR` 覆盖）
+- Windows：`%LOCALAPPDATA%\Programs\xmochi\bin\xmochi.exe`（可用 `XMOCHI_INSTALL_DIR` 覆盖）
+
+脚本行为：下载和校验均在用户目录内的临时暂存区完成；校验通过后才创建目标目录、暂存同目录临时文件并原子替换（Windows 使用旧文件改名备份、失败回滚的策略）；校验或下载任一失败都会保留既有安装并给出非零退出码。支持重复安装/覆盖升级。安装完成后如果目标目录不在当前 `PATH` 中，会打印清晰的 PATH 提示；脚本不会自动修改 shell 配置、系统 `PATH` 或注册表，也不会提权。脚本不接受额外参数。
+
+本地隔离测试或自托管镜像可用 `XMOCHI_RELEASE_BASE_URL` 覆盖下载基址（默认仍为上面的公开 Releases 地址），该环境变量只改变基础 URL，脚本仍执行相同的资产命名、SHA-256 校验与安装流程。
+
+### 支持的平台、架构与制品命名
+
+当前源码实际支持的构建目标是 macOS/Linux 的 `amd64` 与 `arm64`（Linux 仅完成交叉构建验证，运行时未在本环境实测；Windows 当前不是可构建目标）。统一制品命名：
+
+| 平台（`<os>`） | 架构（`<arch>`） | 制品文件 | 状态 |
+| --- | --- | --- | --- |
+| macOS（`darwin`） | `arm64` | `xmochi_darwin_arm64.tar.gz` | 构建并在 macOS arm64 本机验证 |
+| macOS（`darwin`） | `amd64` | `xmochi_darwin_amd64.tar.gz` | 交叉构建验证，未在 Intel Mac 上运行实测 |
+| Linux（`linux`） | `arm64` | `xmochi_linux_arm64.tar.gz` | 交叉构建验证，未在 Linux 上运行实测 |
+| Linux（`linux`） | `amd64` | `xmochi_linux_amd64.tar.gz` | 交叉构建验证，未在 Linux 上运行实测 |
+| Windows（`windows`） | — | 预留 `xmochi_windows_<arch>.zip` | **当前不支持**：源码使用 POSIX 进程/文件 API，尚不能构建 Windows 二进制，因此首个 Release 不会提供 Windows 制品；`install.ps1` 已按统一命名和校验规则提供 Windows 安装流程，但在缺少 Windows 制品时会明确报错退出且不改动现有安装，且未在 Windows 实机实测 |
+
+归档根目录包含单一可执行文件 `xmochi`（Windows 预留为 `xmochi.exe`）。`checksums.txt` 每行格式为：
+
+```text
+<64位十六进制SHA-256>  <制品文件名>
+```
+
+（SHA-256 支持大小写十六进制，文件名前的 `*` 可选；每个文件必须且只能出现一次。）遇到不支持的操作系统/架构、无正式 Release、无匹配平台/架构资产或校验和缺失/不匹配时，两个安装脚本都会明确报错并以非零状态退出，已有安装保持不变。
+
+### 从源码构建（开发者）
+
+需要 Go 1.26 或更高版本（`go.mod` 声明 `go 1.26`；本候选使用 `go1.26.6 darwin/arm64` 验证）。项目只使用 Go 标准库，没有第三方 Go 模块依赖，因此没有 `go.sum`。在仓库根执行：
+
+```sh
+go build -o xmochi ./cmd/xmochi
+go vet ./...
+go test ./...
+```
+
+版本可通过 Go ldflags 注入语义版本（默认开发构建版本为 `dev`）：
+
+```sh
+go build -ldflags "-X github.com/Lixiuxiu559/xMochi/internal/core.Version=v1.2.3" -o xmochi ./cmd/xmochi
+./xmochi version
+# 输出：xmochi v1.2.3
+```
+
+`dev` 或其他非语义版本属于开发/不可比较版本：`xmochi version` 会如实显示 `dev`，自动更新检查不会发起查询，显式 `xmochi update` 会以 `incomparable_version` 明确失败且不替换当前可执行文件。开发者测试还需 Git、Go 编译器（测试内构建合成夹具工具）、POSIX `/bin/sh` 以及 `python3`（外部解释器/进程夹具）；所有测试使用 `t.TempDir()` 内的临时目录/合成 Git 仓库与本地 Git 配置，不访问外网（更新/脚本测试仅使用本地回环模拟源）、不依赖工作区内部仓库或用户全局 Git 配置。当前测试只在 macOS arm64 上实际运行验证。
+
+## 命令
+
+```sh
+xmochi [--json] init [--preview | --apply DIGEST] [--project ID]
+xmochi [--json] check [--full | --staged | --base REV | --recheck RUN] [--reuse PATH]...
+xmochi [--json] baseline propose --history REV --check ID
+xmochi [--json] sonar list|status|trust ID ORIGIN|revoke ID|bind ID KEY|unbind
+xmochi [--json] update
+xmochi [--json] version
+xmochi help | --help | -h
+```
+
+除 `help` 外所有命令支持 `--json`；JSON 模式的标准输出只有一个 JSON 对象，退出码为 `0`（通过/完成/成功更新或无需更新）、`1`（违规）、`2`（未完成、用法、配置或更新失败）。解析或选项互斥失败只输出公共字段；第一次 `--base` 解析失败输出 `invalid_base` 范围对象；`--recheck` 原计划缺失或不可信输出 `invalid_plan` 且不执行检查；复检时原基点对象丢失输出 `base_unavailable` 并保留原六个范围字段。
+
+### version 与 update
+
+- `xmochi version`：终端输出 `xmochi <version>`（开发源码构建默认 `dev`）；JSON 模式返回 `{"schema":1,"command":"version","run":"...","name":"xmochi","version":"<version>"}`。
+- 版本按语义版本（SemVer）比较：支持可选 `v` 前缀、数字段数值比较、预发布标识比较（预发布低于对应正式版）并忽略构建元数据 `+...`；`dev` 或其他非语义版本不参与数值比较。
+- `xmochi update [--json]`：跳过 24 小时缓存，主动查询 GitHub `Lixiuxiu559/xMochi` 的**最新正式 Release**（通过官方 latest release 元数据，并显式拒绝 draft/prerelease），先将语义版本与当前版本比较：
+  - 当前版本等于最新正式版：结果 `up_to_date`，退出 0，不下载。
+  - 当前版本更高：结果 `local_newer`，退出 0，不降级。
+  - 当前版本不可比较（如 `dev`）：原因码 `incomparable_version`，退出 2，不发起网络请求也不替换文件。
+  - 当前平台不受支持：原因码 `unsupported_platform`，退出 2，不替换文件。
+  - 无正式 Release（含 draft/prerelease 或 404）：原因码 `no_release`；无匹配平台资产/校验和：`asset_unavailable`；校验和格式错误：`checksum_invalid`；SHA-256 不匹配：`checksum_mismatch`；下载失败：`download_failed`；归档无效：`invalid_asset`；替换失败：`replace_failed`。以上均退出 2，保留现有安装。
+  - 需要更新时只从**已解析的固定版本 tag** 下载 `xmochi_<os>_<arch>.tar.gz` 与该 tag 对应的 `checksums.txt`，校验 SHA-256 后解出可执行文件；定位并替换**当前实际运行的可执行文件路径**（解析符号链接后的真实路径），不会改错到其他目录的副本。替换前先在目标同目录暂存并校验；Unix 使用同目录原子改名替换并保留原可执行权限，替换后重新读取目标文件核对 SHA-256 与权限，失败则回滚旧文件；Windows 逻辑采用旧文件改名备份、放入新文件、失败回滚，旧文件被占用无法删除时给出明确待处理提示（未在 Windows 实测）。全程不提权、不执行远程脚本、不通过 `curl | sh` 安装。
+  - JSON 输出字段包括 `schema/command/run/status/exit/reasons/currentVersion/latestVersion/result/message`，更新成功时附加 `asset/installedPath/checksum`（`checksum` 为已校验的下载制品 SHA-256），有清理提示时附加 `warning`；`result` 为 `updated`、`up_to_date`、`local_newer` 或 `failed`。
+
+### 自动更新提示
+
+仅面向普通交互终端默认启用，并满足以下边界：
+
+- 每 **24 小时最多查询一次**；时间戳与最近版本缓存在用户缓存目录 `os.UserCacheDir()/xmochi/update-check.json`（权限 `0600`，仅保存 `checkedAt` 与可选 `latestVersion`，不保存任何项目或业务数据）。
+- 使用短超时（2 秒）且在命令执行后尽力尝试；查询、缓存读写或展示任何失败都**静默忽略**，不改变原命令退出码和标准输出。
+- 仅当最新正式 Release 的语义版本**高于**当前版本时，向 **stderr** 输出一行提醒并提示运行 `xmochi update`；不自动安装。
+- 以下情况**禁止**自动查询：CI 环境（`CI`、`GITHUB_ACTIONS`、`GITLAB_CI`、`TRAVIS`、`CIRCLECI`、`BUILDKITE`、`JENKINS_URL`、`TEAMCITY_VERSION`、`TF_BUILD`、`APPVEYOR`、`CODEBUILD_BUILD_ID` 等非空）、非交互终端（stdout 与 stderr 均不是交互终端，包括管道、重定向文件或 `/dev/null`）、任意位置带 `--json` 的调用、开发/非语义版本、`XMOCHI_NO_UPDATE_CHECK=1`，以及 `update`、`help`/`--help`/`-h`、未知命令等路径。
+- 查询只访问公开 Release 元数据地址，不携带项目路径、配置、令牌或其他项目/业务信息。测试/隔离环境可用 `XMOCHI_UPDATE_API_URL`（release 元数据 JSON 地址）与 `XMOCHI_RELEASE_DOWNLOAD_BASE_URL`（固定 tag 制品下载基址，默认 `https://github.com/Lixiuxiu559/xMochi/releases/download`）覆盖上述地址；默认仍为公开 GitHub 地址。
+
+### init
+
+- `init` 默认只读预览；`--apply DIGEST` 核对计划摘要后才写入 `.xmochi/project.json`；`--preview` 与 `--apply` 互斥。应用计划后如仍存在必需缺口（例如缺少可执行入口），配置按计划写入但结果为 `incomplete`、退出码 2，并在 `gaps` 中报告缺口。
+- 首次接入需用 `--project ID` 确认项目标识；预览/取消/摘要不匹配/身份冲突都不写项目文件。重复预览摘要稳定，相同内容应用时不写入、不改时间。
+- 初始化只补无冲突缺项，保留已有入口、手工配置、自定义范围和更严阈值；缺入口的检查以 `argv: null` / `report: null` 保存在配置和缺口里，后续检查会阻断为 `missing_entry`。
+- 初始化不执行项目脚本，不写正式基线，也不会把配置生成标为“已验证”。
+
+### check
+
+- 默认模式取配置 `target` 与 `HEAD` 的唯一共同祖先，按提交/暂存/未暂存/未跟踪四层计算净差与保守影响；新仓、缺目标、浅历史不足或多候选共同祖先时自动回退 `full`，并在 `scope.reason` 报告原因。`--base REV` 只接受唯一提交，`--staged` 只读取 Git 索引对象。
+- 每次检查把输入快照复制到私有缓存目录执行，不原地运行，不把仓库 `.git` 带入副本；原生命令在独立进程组中运行，限制超时、标准输出/错误和 JSON 深度，超时、取消、输出超限、后代泄漏、清理未确认都按未完成处理。
+- 执行与复用前核对工作区外的受信策略与生产者登记，校验 `inputs.bin`（`input/v1` 规范编码）、报告 `reportDigest`、必需附件、完成标记、覆盖范围、测试计数、退出值与超时。没有受信策略、证据不完整、重复 JSON 键、旧输入回执等都不会放行。
+- 有效执行会在已登记的封存根下原子发布回执（`run/check/receipt.json`、`inputs.bin`、报告与附件）；同一项目、同一受控环境、同一输入可直接复用，不重复执行。`--reuse PATH` 只是受信封存目录内的查找线索。
+- 历史归属按规则版本、源码对象、签名、表达式、控制路径和 `identityVersion` 计数差分，支持纯移行、同键增次、修复/新增分别列出、分支互换、缺上下文 `uncertain` 和不可比基线；只读正式基线，从不写入正式基线。
+- 每次规划持久化原始 `scope` 六字段到受保护状态目录；`--recheck RUN` 继承原参数与固定提交对象，不按移动后的同名引用重新解析，并保存连续复检的原始意图。
+
+### baseline propose
+
+- `baseline propose --history REV --check ID` 生成历史基线候选，**不写正式基线**，也不把候选当作正式基线生效。`--history` 解析一次并固定到完整提交对象 ID；不存在、歧义、非提交或对象不可用返回 `invalid_history`，不执行、不复用、不写候选。
+- **可信历史起点**：只在工作区外受保护的 `trust.json` 当前项目对象中读取维护者声明的 `historyCommits` 数组。每项只接受完整小写 commit OID（40/64 位十六进制）；这是维护者对“已核实早于本次改动的允许起点”的背书，Git 只核对对象身份，CLI 不写入、不按提交时间或内容差异推断。合法提交未列入（含跨项目声明）返回 `history_unapproved`，退出 2；入口、复用路径、执行前后及保存前均复核批准仍有效。普通 `check` 不依赖该字段。
+- 使用当前工作区的配置与受保护的受信策略/生产者登记核验检查定义、规则定义摘要、命令、环境与登记授权；历史提交只提供只读文件快照，不读取或执行历史提交里 `.xmochi/project.json` 或其他历史代码自带的命令。历史规则源或声明输入缺失返回 `missing_input`（带脱敏相对路径）；历史不可执行项或策略缺失/撤销、登记禁用、命令不匹配返回 `untrusted_command` 等规范失败。
+- **受保护执行清单**：`baseline propose` 所有正例都必须在受保护 `trust.json` 的对应检查项中提供 `executionFiles`（见下节）；项目外绝对路径没有豁免。缺少清单、路径/值非法、规范化路径冲突、清单文件缺失或摘要漂移、argv 中程序/解释器脚本/配置路径操作数未被清单覆盖、参数内嵌路径角色不明或目录操作数，均返回 `untrusted_command` 并提示补齐/核对 `executionFiles`，退出 2，不启动、不复用、不写候选。执行前、复用、保存前都复核清单与文件内容；已声明的相对执行文件在启动前按当前实际字节重新核对（不只依赖初始工作区快照，改动/缺失即拒绝启动），待执行副本只使用已验证缓存；清单版本进入证据 input 绑定，旧的无绑定证据不可复用。普通 `check` 不要求该字段。
+- 在隔离副本中按当前受信入口对历史快照重新取证（`mode=full`，完整覆盖历史应检对象与测试要求），严格解码并复用普通检查的报告、退出值、必需指标完整性与门槛合同：缺必需指标/单位不符等返回 `metric_missing` 等（与普通检查一致），历史指标低于门槛返回可辨的 `threshold_failed`；问题缺少可证稳定身份或控制上下文时返回 `identity_uncertain`，不猜测写入历史。
+- 候选条目按统一身份（路径、对象、表达式、完整控制路径、`identityVersion`）聚合：同一身份仅一条，`count` 为与 `locations` 长度一致的正整数，`locations` 按行列稳定排序并保留重数/重复位置，首位置与 `line`/`column` 一致；旧基线记录无 `locations` 时仍可读取且不补造或重写原件。`entriesDigest`/`newPartitionDigest`/候选 `id` 按新结构确定性重算。
+- 输出 `proposal`（候选逻辑 ID、目标分区、历史提交与对象、规则摘要、回执引用 `run/check`、input/report/receipt 摘要、旧新分区摘要与历史条目）、`parent`/`parentDigest`（只读加载已配置正式基线的版本与原文摘要，无正式基线时为 null）和 `changes`（历史对象与当前工作区的逐路径增删改差异，含两侧模式/摘要或 unsafe 原因）。候选逻辑 `id` 不含回执路径/摘要，证据绑定由 `receipt`/`receiptDigest` 区分。
+- 候选仅写入受保护私有状态目录：同一逻辑 ID 的首个候选原件保存在 `proposals/<project>/<id>.json`；原回执过期或原 run 被单独撤销但授权仍有效时，重新取证产生的新证据绑定版本另存为 `proposals/<project>/<id>--<receiptDigest>.json`，不覆盖旧原件；有效重复生成仍复用等价回执并保持幂等。写候选前复核当前受保护正式来源（`BaselinePath`）、父值原文摘要、生产者映射、配置/工作区与证据未漂移；来源或父值在途变化返回 `baseline_changed`，无父值起点也复核来源。候选不影响普通 `check`，正式基线路径保持只读且前后不变。
+- 候选失败（退出 2）保留所有既有字段和原因码，并新增顶层 `problems` 数组：每项 `{code,module,check,path,next}`，未知字段为 null、不臆造；`path` 仅为脱敏的项目相对声明路径，不回显绝对临时路径、工具输出、环境或秘密；`next` 给出针对原因的可执行补救方向，JSON 与终端同步展示；指标类问题按真实诊断的实际指标名称生成（如仅缺 `z_missing` 时指向 `z_missing`，多项缺失/单位错误/低门槛按确定性顺序列出实际名称），不按配置名称首项臆造；单个指标仅在单位与数值可比较时才生成门槛诊断（单位错误的低数值只报单位不符，同批其他同单位指标仍独立判定门槛）。
+
+### executionFiles 受保护执行清单
+
+`trust.json` 的 `projects.<project>.checks.<id>` 可声明 `executionFiles`（对象，键为清理后的绝对路径或项目相对斜杠路径，值为完整文件字节的 64 位小写 SHA-256）：
+
+```json
+{
+  "argv": ["/usr/bin/python3", "tools/check.py", "--config", "tools/check.json"],
+  "tool": "check@1",
+  "adapter": "json@1",
+  "ruleDigest": "<64位小写十六进制规则定义摘要>",
+  "executionFiles": {
+    "/usr/bin/python3": "<64位小写十六进制SHA-256>",
+    "tools/check.py": "<64位小写十六进制SHA-256>",
+    "tools/check.json": "<64位小写十六进制SHA-256>"
+  }
+}
+```
+
+- 严格解析：拒绝非法/重复 JSON 键、空/未规范化/越界/带反斜杠或控制字符的路径键、非 64 位小写十六进制摘要，以及项目相对路径与根下等价绝对路径的规范化冲突；不同文件内容相同可共享同一摘要。
+- 覆盖与证明：清单必须覆盖解析后的 executable/argv[0]（含 PATH 解析所得绝对路径）、解释器脚本、可执行配置及实际依赖文件，并覆盖 argv 中所有指向文件/目录的路径操作数（含 `--flag=value` 内嵌路径）；不能仅凭 argv[0] 或扩展名或文件是否存在猜测。`scope` 只用于把历史分析对象当纯数据输入；目录、隐式加载、参数内嵌路径或角色不明均不自动豁免，无法约束即拒绝。相对入口、脚本、配置依赖需同时在当前工作区和历史树证明（历史缺失的清单文件只可在独立执行区注入已核验的当前字节，不写回、不改变历史快照、input 摘要或差异；同名历史内容不同直接拒绝）。
+- 执行区与其他输入：propose 的隔离副本只放入检查 scope 对象、声明的 `inputs`/`source` 历史数据以及清单中已核验的执行文件；清单相对文件使用当前已核验字节覆盖到独立执行副本，其他历史文件不会自动出现在执行上下文。
+- 支持边界（避免过度防御）：清单只需声明实际程序入口、明确脚本、可执行配置及已知执行依赖，不要求穷举系统库、运行时传递依赖或推断任意命令语法；当前识别明显的路径操作数（绝对路径、含 `/` 的相对路径、`.`/`..`/`./`/`../` 前缀、`--flag=value` 简单内嵌路径）以及存在/已声明的无斜杠项目根普通文件名（如解释器明确脚本，按相对路径校验，命中 scope/inputs/source 也不能绕过清单）；其余复杂/附着在短选项上的内嵌路径、目录操作数、隐式加载和角色不明用法按不支持拒绝并提示补齐清单，不提供通用 shell 解析或沙箱。
+- 迁移示例：已有 `trust.json` 检查若只有 `argv/ruleDigest`，需由维护者在工作区外为每个实际执行路径补齐 `executionFiles` 摘要后才能运行 `baseline propose`；`xmochi check` 可继续在无该字段时工作，但同一检查一旦声明该字段，其证据 input 摘要会包含清单版本（按名称排序将 `xmochi.executionFiles:<路径>` → `<摘要>` 合并进 `dependencies` 的 `dependencyDigest` 编码），旧的无绑定或旧版本回执不会被 propose 复用。
+
+### 受保护状态与配置
+
+本机状态默认位于系统用户配置目录下的 `xmochi/`（缓存位于用户缓存目录的 `xmochi/`）。目录与文件须位于工作区外、非符号链接且不可被组/其他用户写。MVP 使用以下文件：
+
+- `trust.json`：受信策略。结构见下文示例；包含项目根绝对路径、`profile`、可选 `producer` 与只读 `baselinePath`、可选维护者背书 `historyCommits`（完整 commit OID 数组，仅供 `baseline propose` 核验历史起点，`check` 不依赖），以及按检查 ID 绑定的 `argv`、`tool`、`adapter`、`ruleDigest`、`executionFiles`（propose 必需的执行清单）、`environment`、`dependencies` 等。项目配置的 `argv` 必须与受信 `argv` 完全一致，受信策略只能加严要求，不能削弱。
+- `registry/<project>/<producer>.json`：生产者登记，字段为 `schema/project/producer/generation/enabled/checks/profile/maxAgeSeconds/revokedRuns`。
+- `sealed/<project>/<producer>/<run>/<check>/`：封存回执目录，文件只读、目录不可写。
+- `plans/<project>/<run>.json`：复检计划与完整性摘要，私有权限。
+- `proposals/<project>/<id>.json`（及证据绑定版本 `<id>--<receiptDigest>.json`）：仅供审核的历史基线候选，私有权限，不作为正式基线生效。
+- 用户缓存目录下的 `xmochi/update-check.json`：自动更新提示的 24 小时查询缓存，仅保存时间戳与最近版本，不保存项目数据。
+
+受信示例（`trust.json`，`executionFiles` 为 `baseline propose` 所需；普通 `check` 不要求）：
+
+```json
+{
+  "schema": 1,
+  "projects": {
+    "shop": {
+      "root": "/abs/path/to/shop",
+      "producer": "approved-local-runner",
+      "profile": "shop-refund-v1",
+      "identityVersion": "1",
+      "historyCommits": ["<已核实早于本次改动的完整提交对象ID>"],
+      "checks": {
+        "refund": {
+          "argv": ["tools/refund-check", "--json"],
+          "tool": "refund-check@1",
+          "adapter": "json@1",
+          "ruleDigest": "<64位小写十六进制规则定义字节摘要>",
+          "executionFiles": {
+            "tools/refund-check": "<64位小写十六进制SHA-256>"
+          },
+          "environment": {"JDK": "17.0.18"},
+          "dependencies": {}
+        }
+      }
+    }
+  }
+}
+```
+
+项目接入配置 `.xmochi/project.json` 字段：`schema`、`project`、`target`、`modules`（`id/root/dependsOn`，`dependsOn: null` 表示依赖未知）、`checks`（含 `id/module/analysis/rule/version/source/required/scope/requires/argv/inputs/report/tests/findingExits/severity/timeoutSeconds` 及可选 `metrics`、`attachments`）。检查项按项目声明执行，工具从快照根目录运行并把 `json-v1` 报告写到标准输出。
+
+只读基线文件（`baselinePath`，由外部受保护路径提供，CLI 从不写入）示例：
+
+```json
+{
+  "schema": 1,
+  "project": "shop",
+  "revision": 7,
+  "checks": [{
+    "id": "refund", "module": "root", "analysis": "Java", "rule": "paid-only", "version": "1",
+    "identityVersion": "1", "scope": ["src"],
+    "entries": [{
+      "path": "src/Refund.java", "line": 20, "column": 5,
+      "object": "Refund.apply(Order)", "expression": "refund(order)",
+      "controlPath": [["conditional", "x > 0", "then"]],
+      "count": 1, "severity": "error", "basis": "未校验支付状态", "fix": "拒绝未支付订单的退款请求，复跑原用例"
+    }]
+  }]
+}
+```
+
+`controlPath` 为 `null` 或缺失表示缺少分支证据；字符串 `unconditional` 只有在 `syntaxVerified: true` 时才归一为无条件 `[]`。条目可选 `locations` 数组按行列顺序列出该身份的全部原始位置（长度与 `count` 一致，首位置与 `line`/`column` 一致）；旧基线无该字段仍按原规则读取，不自动补造或改写旧原件。普通 `check` 对新格式条目逐次使用 `locations` 位置报告已修复项（按顺序保留重复位置），旧格式仍重复旧条目 `line`/`column`。
+
+### sonar（离线状态）
+
+- `sonar trust ID ORIGIN` 登记/更新本机对 HTTPS 服务的信任（拒绝内嵌凭据与同名换址）；`revoke ID` 递增信任修订并撤销；`bind ID KEY` / `unbind` 管理当前项目唯一绑定，拒绝跨项目复用同一服务与目标键。
+- `sonar list` 展示登记服务；`sonar status` 按绑定、信任修订和可选只读事实文件 `sonar/facts/{ops,cred}/<project>/<service>/<key>/status.json` 计算固定八字段 `remote` 状态。首版不连接服务、不读取令牌、不探测、不扫描、不上传。
+- 状态优先级与 `remote.reasons` 次序固定为：`ambiguous` → `untrusted` → `changed` → `unbound` → `unverified` → 事实冲突/不可用/凭据故障/无可用事实；输出时间统一为 UTC 并去掉小数尾零。
+
+## 已知边界与未实现项
+
+- **首个 GitHub Release 尚未发布**：在线一键安装与更新源在首个正式 Release 发布预编译制品和 `checksums.txt` 前不可用；安装与更新脚本会明确失败并保留既有安装。本文档不声明任何已发布版本号或可用下载地址。
+- `baseline propose` 只生成供人工审核的本机候选（私有状态目录内），未实现正式基线发布、维护者审核或恢复协议；`check` 只读正式基线，候选无豁免效力。
+- SonarQube 远端扫描/上传、在途撤销、CI 集成与 `baseline` 发布/恢复设施未实现；`sonar` 仅提供本地离线登记、绑定与状态判定。
+- 原生报告适配器目前支持 `json-v1`；未实现依赖外部分析器原生格式的适配器，也不自动安装分析器。
+- 当前仅在 macOS arm64 上完成构建、测试和 CLI 冒烟验证；Linux amd64/arm64 仅做交叉构建验证，未在 Linux 主机运行测试；Windows 当前无法构建（依赖 POSIX 进程/文件 API），`install.ps1` 和 `xmochi update` 的 Windows 文件占用分支未在 Windows 实机验证。
+- 受信策略、生产者登记和基线采用本地文件布局，依赖操作系统文件权限；MVP 未实现正式发布主机、锁恢复、独立审计链、Windows/Linux 运行验证。
+- 自动更新提示与显式更新只访问公开 GitHub Release 元数据/正式制品；不支持预发布版本，不发送项目数据，不自动安装，不修改用户 shell 配置或系统 `PATH`，不提权。
