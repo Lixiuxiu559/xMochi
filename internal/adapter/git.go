@@ -13,6 +13,7 @@ import (
 	"os/exec"
 	"path"
 	"path/filepath"
+	"runtime"
 	"sort"
 	"strconv"
 	"strings"
@@ -28,6 +29,10 @@ type CaptureResult = core.CaptureResult
 type DriftResult = core.DriftResult
 
 func gitEnv() []string {
+	return gitEnvWithSelection(nil)
+}
+
+func gitEnvWithSelection(selection map[string]string) []string {
 	env := []string{
 		"PATH=" + os.Getenv("PATH"),
 		"HOME=" + os.Getenv("HOME"),
@@ -38,7 +43,336 @@ func gitEnv() []string {
 		"GIT_NO_LAZY_FETCH=1",
 		"GIT_CONFIG_NOSYSTEM=1",
 	}
+	for _, key := range []string{"GIT_INDEX_FILE", "GIT_OBJECT_DIRECTORY", "GIT_ALTERNATE_OBJECT_DIRECTORIES"} {
+		if value, ok := selection[key]; ok {
+			env = append(env, key+"="+value)
+		}
+	}
 	return env
+}
+
+// stagedGitEnv builds the controlled Git environment for staged snapshot
+// capture. Only the index and object-store selection variables are inherited
+// from the caller. When the caller's working directory and root are the same
+// directory, raw values pass through so Git applies its own path and quoting
+// semantics (including symlink parent components, Windows drive forms, and
+// C-style alternates). Otherwise relative paths are anchored to the caller's
+// working directory without lexical Clean/Join folding.
+func stagedGitEnv(root string) ([]string, *XError) {
+	cwd, err := os.Getwd()
+	if err != nil {
+		return nil, xerr("git_error", "cannot resolve caller working directory for staged Git environment")
+	}
+	raw := map[string]string{}
+	for _, key := range []string{"GIT_INDEX_FILE", "GIT_OBJECT_DIRECTORY", "GIT_ALTERNATE_OBJECT_DIRECTORIES"} {
+		if value, ok := os.LookupEnv(key); ok {
+			raw[key] = value
+		}
+	}
+	if sameDirectory(cwd, root) {
+		return gitEnvWithSelection(raw), nil
+	}
+	windows := runtime.GOOS == "windows"
+	selection := map[string]string{}
+	for _, key := range []string{"GIT_INDEX_FILE", "GIT_OBJECT_DIRECTORY", "GIT_ALTERNATE_OBJECT_DIRECTORIES"} {
+		value, ok := raw[key]
+		if !ok {
+			continue
+		}
+		if key == "GIT_ALTERNATE_OBJECT_DIRECTORIES" {
+			resolved, xe := resolveAlternateObjectDirectories(cwd, value, windows)
+			if xe != nil {
+				return nil, xe
+			}
+			selection[key] = resolved
+			continue
+		}
+		resolved, xe := resolveStagedEnvPath(cwd, value, windows)
+		if xe != nil {
+			return nil, xe
+		}
+		selection[key] = resolved
+	}
+	return gitEnvWithSelection(selection), nil
+}
+
+func sameDirectory(a, b string) bool {
+	if a == "" || b == "" {
+		return false
+	}
+	if a == b {
+		return true
+	}
+	if ai, err := os.Stat(a); err == nil {
+		if bi, err := os.Stat(b); err == nil && os.SameFile(ai, bi) {
+			return true
+		}
+	}
+	if runtime.GOOS == "windows" {
+		trim := func(v string) string { return strings.TrimRight(v, "\\/") }
+		return strings.EqualFold(trim(a), trim(b))
+	}
+	return false
+}
+
+func resolveStagedEnvPath(cwd, value string, windows bool) (string, *XError) {
+	if value == "" {
+		return "", nil
+	}
+	if windows {
+		return resolveWindowsStagedEnvPath(cwd, value)
+	}
+	if strings.HasPrefix(value, "/") {
+		return value, nil
+	}
+	if cwd == "" {
+		return "", xerr("git_error", "cannot resolve staged relative path: caller working directory unavailable")
+	}
+	if strings.HasSuffix(cwd, "/") {
+		return cwd + value, nil
+	}
+	return cwd + "/" + value, nil
+}
+
+func resolveWindowsStagedEnvPath(cwd, value string) (string, *XError) {
+	if value == "" {
+		return "", nil
+	}
+	// UNC or device-namespace paths are already rooted.
+	if len(value) >= 2 && isWindowsPathSeparator(value[0]) && isWindowsPathSeparator(value[1]) {
+		return value, nil
+	}
+	// Drive-absolute path, e.g. C:\dir or C:/dir.
+	if len(value) >= 3 && isASCIIAlpha(value[0]) && value[1] == ':' && isWindowsPathSeparator(value[2]) {
+		return value, nil
+	}
+	// Root-relative path, e.g. \Users\... (root of the current drive).
+	if isWindowsPathSeparator(value[0]) {
+		drive, ok := windowsDrivePrefix(cwd)
+		if !ok {
+			return "", xerr("git_error", "cannot resolve Windows root-relative staged path without caller drive")
+		}
+		return drive + value, nil
+	}
+	// Drive-relative path, e.g. C:..\dir (current directory on drive C).
+	if len(value) >= 2 && isASCIIAlpha(value[0]) && value[1] == ':' {
+		drive, ok := windowsDrivePrefix(cwd)
+		if !ok || !strings.EqualFold(drive, value[:2]) {
+			return "", xerr("git_error", "cannot resolve Windows drive-relative staged path for another drive")
+		}
+		rest := value[2:]
+		if rest == "" {
+			return cwd, nil
+		}
+		if strings.HasSuffix(cwd, `\`) || strings.HasSuffix(cwd, "/") {
+			return cwd + rest, nil
+		}
+		return cwd + `\` + rest, nil
+	}
+	if cwd == "" {
+		return "", xerr("git_error", "cannot resolve staged relative path: caller working directory unavailable")
+	}
+	if strings.HasSuffix(cwd, `\`) || strings.HasSuffix(cwd, "/") {
+		return cwd + value, nil
+	}
+	return cwd + `\` + value, nil
+}
+
+func isWindowsPathSeparator(c byte) bool {
+	return c == '\\' || c == '/'
+}
+
+func isASCIIAlpha(c byte) bool {
+	return (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z')
+}
+
+func windowsDrivePrefix(path string) (string, bool) {
+	if len(path) >= 2 && isASCIIAlpha(path[0]) && path[1] == ':' {
+		return path[:2], true
+	}
+	return "", false
+}
+
+func alternateObjectPathSeparatorFor(windows bool) byte {
+	if windows {
+		return ';'
+	}
+	return ':'
+}
+
+func alternateObjectPathSeparator() byte {
+	return alternateObjectPathSeparatorFor(runtime.GOOS == "windows")
+}
+
+func resolveAlternateObjectDirectories(cwd, raw string, windows bool) (string, *XError) {
+	sep := alternateObjectPathSeparatorFor(windows)
+	entries, xe := splitAlternateObjectDirectories(raw, sep)
+	if xe != nil {
+		return "", xe
+	}
+	resolved := make([]string, 0, len(entries))
+	for _, entry := range entries {
+		if entry == "" {
+			continue
+		}
+		pathValue, xe := resolveStagedEnvPath(cwd, entry, windows)
+		if xe != nil {
+			return "", xe
+		}
+		resolved = append(resolved, quoteAlternateObjectPath(pathValue, sep))
+	}
+	return strings.Join(resolved, string(sep)), nil
+}
+
+func splitAlternateObjectDirectories(raw string, sep byte) ([]string, *XError) {
+	var out []string
+	for i := 0; i < len(raw); {
+		if raw[i] == '"' {
+			value, next, ok := unquoteGitCStyle(raw, i)
+			if !ok {
+				return nil, xerr("git_error", "invalid quoted path in GIT_ALTERNATE_OBJECT_DIRECTORIES")
+			}
+			if next < len(raw) && raw[next] != sep {
+				return nil, xerr("git_error", "invalid GIT_ALTERNATE_OBJECT_DIRECTORIES entry after quoted path")
+			}
+			out = append(out, value)
+			if next >= len(raw) {
+				break
+			}
+			i = next + 1
+			if i == len(raw) {
+				out = append(out, "")
+			}
+			continue
+		}
+		j := strings.IndexByte(raw[i:], sep)
+		if j < 0 {
+			out = append(out, raw[i:])
+			break
+		}
+		out = append(out, raw[i:i+j])
+		i += j + 1
+		if i == len(raw) {
+			out = append(out, "")
+			break
+		}
+	}
+	return out, nil
+}
+
+func unquoteGitCStyle(raw string, start int) (string, int, bool) {
+	if start >= len(raw) || raw[start] != '"' {
+		return "", start, false
+	}
+	var b strings.Builder
+	i := start + 1
+	for i < len(raw) {
+		c := raw[i]
+		if c == '"' {
+			return b.String(), i + 1, true
+		}
+		if c != '\\' {
+			b.WriteByte(c)
+			i++
+			continue
+		}
+		i++
+		if i >= len(raw) {
+			return "", 0, false
+		}
+		esc := raw[i]
+		i++
+		switch esc {
+		case 'a':
+			b.WriteByte('\a')
+		case 'b':
+			b.WriteByte('\b')
+		case 'f':
+			b.WriteByte('\f')
+		case 'n':
+			b.WriteByte('\n')
+		case 'r':
+			b.WriteByte('\r')
+		case 't':
+			b.WriteByte('\t')
+		case 'v':
+			b.WriteByte('\v')
+		case '\\':
+			b.WriteByte('\\')
+		case '"':
+			b.WriteByte('"')
+		case '0', '1', '2', '3', '4', '5', '6', '7':
+			// Git's C-style unquote requires exactly three octal digits.
+			if i+1 >= len(raw) {
+				return "", 0, false
+			}
+			d1, d2 := raw[i], raw[i+1]
+			if d1 < '0' || d1 > '7' || d2 < '0' || d2 > '7' {
+				return "", 0, false
+			}
+			value := int(esc-'0')*64 + int(d1-'0')*8 + int(d2-'0')
+			if value > 255 {
+				return "", 0, false
+			}
+			i += 2
+			b.WriteByte(byte(value))
+		default:
+			return "", 0, false
+		}
+	}
+	return "", 0, false
+}
+
+func quoteAlternateObjectPath(value string, sep byte) string {
+	if value == "" {
+		return ""
+	}
+	needsQuote := value[0] == '"'
+	if !needsQuote {
+		for i := 0; i < len(value); i++ {
+			c := value[i]
+			if c == '"' || c == sep || c < 0x20 || c == 0x7f {
+				needsQuote = true
+				break
+			}
+		}
+	}
+	if !needsQuote {
+		return value
+	}
+	var b strings.Builder
+	b.WriteByte('"')
+	for i := 0; i < len(value); i++ {
+		c := value[i]
+		switch c {
+		case '\\':
+			b.WriteString(`\\`)
+		case '"':
+			b.WriteString(`\"`)
+		case '\a':
+			b.WriteString(`\a`)
+		case '\b':
+			b.WriteString(`\b`)
+		case '\f':
+			b.WriteString(`\f`)
+		case '\n':
+			b.WriteString(`\n`)
+		case '\r':
+			b.WriteString(`\r`)
+		case '\t':
+			b.WriteString(`\t`)
+		case '\v':
+			b.WriteString(`\v`)
+		default:
+			if c < 0x20 || c == 0x7f {
+				fmt.Fprintf(&b, "\\%03o", c)
+			} else {
+				b.WriteByte(c)
+			}
+		}
+	}
+	b.WriteByte('"')
+	return b.String()
 }
 
 func gitBinary() (string, error) {
@@ -54,6 +388,10 @@ func gitBinary() (string, error) {
 }
 
 func runGit(ctx context.Context, root string, stdin []byte, args ...string) ([]byte, int, string, error) {
+	return runGitWithEnv(ctx, root, gitEnv(), stdin, args...)
+}
+
+func runGitWithEnv(ctx context.Context, root string, env []string, stdin []byte, args ...string) ([]byte, int, string, error) {
 	bin, err := gitBinary()
 	if err != nil {
 		return nil, -1, "", xerr("git_unavailable", "git executable not found")
@@ -63,7 +401,7 @@ func runGit(ctx context.Context, root string, stdin []byte, args ...string) ([]b
 	cctx, cancel := context.WithTimeout(ctx, 2*time.Minute)
 	defer cancel()
 	cmd := exec.CommandContext(cctx, bin, full...)
-	cmd.Env = gitEnv()
+	cmd.Env = env
 	if stdin != nil {
 		cmd.Stdin = bytes.NewReader(stdin)
 	}
@@ -82,15 +420,23 @@ func runGit(ctx context.Context, root string, stdin []byte, args ...string) ([]b
 }
 
 func gitRepo(root string) bool {
-	_, code, _, err := runGit(context.Background(), root, nil, "rev-parse", "--git-dir")
+	return gitRepoWithEnv(root, gitEnv())
+}
+
+func gitRepoWithEnv(root string, env []string) bool {
+	_, code, _, err := runGitWithEnv(context.Background(), root, env, nil, "rev-parse", "--git-dir")
 	return err == nil && code == 0
 }
 
 func gitResolveCommit(root, rev string) (string, bool) {
+	return gitResolveCommitWithEnv(root, rev, gitEnv())
+}
+
+func gitResolveCommitWithEnv(root, rev string, env []string) (string, bool) {
 	if rev == "" || strings.ContainsRune(rev, 0) {
 		return "", false
 	}
-	out, code, _, err := runGit(context.Background(), root, nil, "rev-parse", "--verify", "--quiet", "--end-of-options", rev+"^{commit}")
+	out, code, _, err := runGitWithEnv(context.Background(), root, env, nil, "rev-parse", "--verify", "--quiet", "--end-of-options", rev+"^{commit}")
 	if err != nil || code != 0 {
 		return "", false
 	}
@@ -114,10 +460,14 @@ func isObjectID(s string) bool {
 }
 
 func gitObjectType(root, oid string) (string, bool) {
+	return gitObjectTypeWithEnv(root, oid, gitEnv())
+}
+
+func gitObjectTypeWithEnv(root, oid string, env []string) (string, bool) {
 	if !isObjectID(oid) {
 		return "", false
 	}
-	out, code, _, err := runGit(context.Background(), root, nil, "cat-file", "-t", oid)
+	out, code, _, err := runGitWithEnv(context.Background(), root, env, nil, "cat-file", "-t", oid)
 	if err != nil || code != 0 {
 		return "", false
 	}
@@ -144,7 +494,11 @@ func gitShallow(root string) bool {
 }
 
 func gitEmptyTree(root string) (string, bool) {
-	out, code, _, err := runGit(context.Background(), root, []byte{}, "hash-object", "-t", "tree", "--stdin")
+	return gitEmptyTreeWithEnv(root, gitEnv())
+}
+
+func gitEmptyTreeWithEnv(root string, env []string) (string, bool) {
+	out, code, _, err := runGitWithEnv(context.Background(), root, env, []byte{}, "hash-object", "-t", "tree", "--stdin")
 	if err != nil || code != 0 {
 		return "", false
 	}
@@ -366,8 +720,12 @@ func captureWorkspace(root string, gitAware bool) (*Snapshot, error) {
 }
 
 func indexIntentToAdd(root string) map[string]bool {
+	return indexIntentToAddWithEnv(root, gitEnv())
+}
+
+func indexIntentToAddWithEnv(root string, env []string) map[string]bool {
 	intent := map[string]bool{}
-	statusOut, scode, _, serr := runGit(context.Background(), root, nil, "status", "--porcelain=v2", "-z", "--untracked-files=no")
+	statusOut, scode, _, serr := runGitWithEnv(context.Background(), root, env, nil, "status", "--porcelain=v2", "-z", "--untracked-files=no")
 	if serr != nil || scode != 0 {
 		return intent
 	}
@@ -391,10 +749,14 @@ func indexIntentToAdd(root string) map[string]bool {
 // ReadConfigStaged reads .xmochi/project.json from Git index objects only.
 // It never falls back to the worktree config.
 func (e *Env) ReadConfigStaged(root string) (*core.Config, []byte, bool, error) {
-	if !gitRepo(root) {
+	env, envErr := stagedGitEnv(root)
+	if envErr != nil {
+		return nil, nil, false, envErr
+	}
+	if !gitRepoWithEnv(root, env) {
 		return nil, nil, false, xerr("git_unavailable", "staged mode requires a Git repository")
 	}
-	out, code, stderr, err := runGit(context.Background(), root, nil, "ls-files", "--cached", "--stage", "-z", "--", ".xmochi/project.json")
+	out, code, stderr, err := runGitWithEnv(context.Background(), root, env, nil, "ls-files", "--cached", "--stage", "-z", "--", ".xmochi/project.json")
 	if err != nil {
 		return nil, nil, false, xerr("git_unavailable", err.Error())
 	}
@@ -412,7 +774,7 @@ func (e *Env) ReadConfigStaged(root string) (*core.Config, []byte, bool, error) 
 		return nil, nil, false, xerr("index_conflict", "staged config has conflicting index stages")
 	}
 	ent := entries[0]
-	if indexIntentToAdd(root)[ent.path] {
+	if indexIntentToAddWithEnv(root, env)[ent.path] {
 		return nil, nil, false, xerr("missing_object", "staged config is intent-to-add without object")
 	}
 	switch ent.mode {
@@ -427,7 +789,7 @@ func (e *Env) ReadConfigStaged(root string) (*core.Config, []byte, bool, error) 
 	if !isObjectID(ent.oid) || strings.Trim(ent.oid, "0") == "" {
 		return nil, nil, false, xerr("missing_object", "staged config object id missing")
 	}
-	blob, bcode, _, berr := runGit(context.Background(), root, nil, "cat-file", "blob", ent.oid)
+	blob, bcode, _, berr := runGitWithEnv(context.Background(), root, env, nil, "cat-file", "blob", ent.oid)
 	if berr != nil {
 		return nil, nil, false, xerr("git_unavailable", berr.Error())
 	}
@@ -480,8 +842,8 @@ func parseIndexEntries(raw []byte) ([]indexEntry, *XError) {
 	return out, nil
 }
 
-func captureIndex(root, base string) (*Snapshot, string, []string, *XError) {
-	raw, code, stderr, err := runGit(context.Background(), root, nil, "ls-files", "--cached", "--stage", "-z", "--")
+func captureIndex(root, base string, env []string) (*Snapshot, string, []string, *XError) {
+	raw, code, stderr, err := runGitWithEnv(context.Background(), root, env, nil, "ls-files", "--cached", "--stage", "-z", "--")
 	if err != nil {
 		return nil, "", nil, xerr("git_unavailable", err.Error())
 	}
@@ -494,7 +856,7 @@ func captureIndex(root, base string) (*Snapshot, string, []string, *XError) {
 		return nil, "", nil, xe
 	}
 	// Detect unmerged/conflict stages and intent-to-add entries.
-	intent := indexIntentToAdd(root)
+	intent := indexIntentToAddWithEnv(root, env)
 	snap := &Snapshot{Files: map[string]*SnapshotFile{}, Unsafe: map[string]string{}, Mode: "index"}
 	// Preserve deterministic order.
 	sort.Slice(entries, func(i, j int) bool { return entries[i].path < entries[j].path })
@@ -510,7 +872,7 @@ func captureIndex(root, base string) (*Snapshot, string, []string, *XError) {
 			if !isObjectID(ent.oid) || strings.Trim(ent.oid, "0") == "" {
 				return nil, "", nil, xerr("missing_object", "index entry has no object id")
 			}
-			blob, code, _, err := runGit(context.Background(), root, nil, "cat-file", "blob", ent.oid)
+			blob, code, _, err := runGitWithEnv(context.Background(), root, env, nil, "cat-file", "blob", ent.oid)
 			if err != nil {
 				return nil, "", nil, xerr("git_unavailable", err.Error())
 			}
@@ -528,7 +890,7 @@ func captureIndex(root, base string) (*Snapshot, string, []string, *XError) {
 	}
 	var changes []string
 	if base != "" {
-		treeOut, tcode, tstderr, terr := runGit(context.Background(), root, nil, "ls-tree", "-r", "-z", base)
+		treeOut, tcode, tstderr, terr := runGitWithEnv(context.Background(), root, env, nil, "ls-tree", "-r", "-z", base)
 		if terr != nil {
 			return nil, "", nil, xerr("git_unavailable", terr.Error())
 		}
@@ -683,17 +1045,26 @@ func CaptureInitial(root string, cfg *core.Config, mode string, baseArg *string)
 		res.BaseKind = "commit"
 		return res
 	case "staged":
-		if !gitRepo(root) {
+		env, envErr := stagedGitEnv(root)
+		if envErr != nil {
+			scope := localScope("staged", nil, nil, nil, nil, strptr(envErr.Code))
+			scope.Actual = nil
+			res.Scope = scope
+			res.BadScope = true
+			res.Err = envErr
+			return res
+		}
+		if !gitRepoWithEnv(root, env) {
 			scope := localScope("staged", nil, nil, nil, nil, strptr("git_unavailable"))
 			scope.Actual = nil
 			res.Scope = scope
 			res.BadScope = true
 			return res
 		}
-		head, ok := gitResolveCommit(root, "HEAD")
+		head, ok := gitResolveCommitWithEnv(root, "HEAD", env)
 		if !ok {
 			// Check whether this is an unborn branch (repo exists, HEAD unresolved).
-			empty, eok := gitEmptyTree(root)
+			empty, eok := gitEmptyTreeWithEnv(root, env)
 			if !eok {
 				res.Err = xerr("git_error", "cannot compute empty tree for unborn branch")
 				return res
@@ -703,7 +1074,7 @@ func CaptureInitial(root string, cfg *core.Config, mode string, baseArg *string)
 		} else {
 			res.BaseKind = "commit"
 		}
-		snap, idxSig, changes, xe := captureIndex(root, head)
+		snap, idxSig, changes, xe := captureIndex(root, head, env)
 		if xe != nil {
 			scope := localScope("staged", nil, nil, nil, nil, strptr(xe.Code))
 			scope.Actual = nil
@@ -846,7 +1217,12 @@ func CaptureRecheck(root string, cfg *core.Config, sc core.PlanScope) *CaptureRe
 		if sc.Base != nil {
 			base = *sc.Base
 		}
-		snap, idxSig, changes, xe := captureIndex(root, base)
+		env, envErr := stagedGitEnv(root)
+		if envErr != nil {
+			res.Err = envErr
+			return res
+		}
+		snap, idxSig, changes, xe := captureIndex(root, base, env)
 		if xe != nil {
 			res.Err = xe
 			return res
@@ -855,8 +1231,7 @@ func CaptureRecheck(root string, cfg *core.Config, sc core.PlanScope) *CaptureRe
 		res.Snapshot = snap
 		res.GitAware = true
 		res.IndexSig = idxSig
-		if _, ok := gitObjectType(root, base); ok {
-			t, _ := gitObjectType(root, base)
+		if t, ok := gitObjectTypeWithEnv(root, base, env); ok {
 			res.BaseKind = t
 		}
 		return res
@@ -917,9 +1292,15 @@ func DetectDrift(root string, res *CaptureResult) DriftResult {
 	var newSnap *Snapshot
 	var err error
 	if cur == "staged" {
+		env, envErr := stagedGitEnv(root)
+		if envErr != nil {
+			dr.Err = envErr
+			dr.AllAffected = true
+			return dr
+		}
 		var xe *XError
 		var newSig string
-		newSnap, newSig, _, xe = captureIndex(root, "")
+		newSnap, newSig, _, xe = captureIndex(root, "", env)
 		if xe != nil {
 			dr.Err = xe
 			dr.AllAffected = true
@@ -931,7 +1312,7 @@ func DetectDrift(root string, res *CaptureResult) DriftResult {
 		}
 		// Also detect HEAD ref movement for staged mode.
 		if res.BaseKind == "commit" && res.Scope.Base != nil {
-			if curHead, ok := gitResolveCommit(root, "HEAD"); ok && curHead != *res.Scope.Base {
+			if curHead, ok := gitResolveCommitWithEnv(root, "HEAD", env); ok && curHead != *res.Scope.Base {
 				dr.RefsChanged = true
 				dr.AllAffected = true
 			}
