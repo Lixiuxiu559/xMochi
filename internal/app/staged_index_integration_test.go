@@ -383,7 +383,7 @@ func TestStagedCheckFollowsIsolatedIndexAndObjectStore(t *testing.T) {
 		repo := h.root
 		home := stagedAppHome(t)
 		env := stagedAppGitEnv(home, nil)
-		base := t.TempDir()
+		base := canon(t, t.TempDir())
 		caller := filepath.Join(base, "caller", "nested")
 		if err := os.MkdirAll(caller, 0o755); err != nil {
 			t.Fatal(err)
