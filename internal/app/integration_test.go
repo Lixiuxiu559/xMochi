@@ -934,11 +934,41 @@ func TestBaselineClassificationAndDrift(t *testing.T) {
 	h.writeConfig(driftArgv, 10)
 	writeFile(t, h.srcPath, violatingSource, 0o644)
 	sealedBefore := h.sealedCount()
+	logBefore := h.logLines()
 	done := make(chan core.CheckOutput, 1)
 	go func() { done <- h.check(app.CheckRequest{}) }()
-	time.Sleep(120 * time.Millisecond)
+	// Synchronize on the fixture tool's execution log (written before it
+	// sleeps) instead of a fixed sleep so slow runners cannot race the
+	// initial snapshot capture.
+	startDeadline := time.Now().Add(10 * time.Second)
+	started := false
+	for time.Now().Before(startDeadline) {
+		select {
+		case early := <-done:
+			t.Fatalf("drift check finished before tool start was observed: %+v", early)
+		default:
+		}
+		if h.logLines() > logBefore {
+			started = true
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	if !started {
+		select {
+		case late := <-done:
+			t.Fatalf("timed out waiting for tool execution log before drift mutation; check finished: %+v", late)
+		default:
+		}
+		t.Fatal("timed out waiting for tool execution log before drift mutation")
+	}
 	writeFile(t, h.srcPath, fixedSource, 0o644)
-	drifted := <-done
+	var drifted core.CheckOutput
+	select {
+	case drifted = <-done:
+	case <-time.After(10 * time.Second):
+		t.Fatal("timed out waiting for drift check result after source mutation")
+	}
 	if drifted.Exit != 2 || drifted.Status != "incomplete" || drifted.Items[0].State != "incomplete" ||
 		drifted.Items[0].Reason == nil || *drifted.Items[0].Reason != "input_changed" {
 		t.Fatalf("drift result wrong: %+v", drifted)

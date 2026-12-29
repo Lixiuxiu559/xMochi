@@ -25,14 +25,29 @@ func python3Path(t *testing.T) string {
 		if err != nil {
 			continue
 		}
-		if err := exec.Command(p, "-c", "pass").Run(); err != nil {
-			continue
-		}
 		abs, err := filepath.Abs(p)
 		if err != nil {
-			t.Fatal(err)
+			continue
 		}
-		return abs
+		// Resolve interpreter symlinks (for example the GitHub Windows runner
+		// links python3.exe to python.exe). The product deliberately rejects
+		// linked executables, so fixtures must reference the real regular file.
+		real, err := filepath.EvalSymlinks(abs)
+		if err != nil {
+			continue
+		}
+		real, err = filepath.Abs(real)
+		if err != nil {
+			continue
+		}
+		fi, err := os.Stat(real)
+		if err != nil || !fi.Mode().IsRegular() {
+			continue
+		}
+		if err := exec.Command(real, "-c", "pass").Run(); err != nil {
+			continue
+		}
+		return real
 	}
 	t.Skip("python3 is required for external interpreter fixtures")
 	return ""
@@ -61,10 +76,11 @@ if REQUIRE_CONFIG:
         sys.exit(7)
     if 'current-config' not in cfg:
         sys.exit(8)
-files = sorted(str(p) for p in pathlib.Path('internal/core').glob('*.go'))
+paths = {p.as_posix(): p for p in pathlib.Path('internal/core').glob('*.go')}
+files = sorted(paths)
 findings = []
 for f in files:
-    for i, line in enumerate(pathlib.Path(f).read_text().splitlines(), 1):
+    for i, line in enumerate(paths[f].read_text().splitlines(), 1):
         if 'package' in line:
             findings.append({"path": f, "line": i, "column": 1, "severity": "error",
                 "object": "Error.construct", "expression": "package", "controlPath": [],

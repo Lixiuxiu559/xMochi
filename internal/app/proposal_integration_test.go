@@ -22,10 +22,11 @@ import (
 // tag or ref is created in the fixture and HEAD stays unborn.
 
 type propCheckSpec struct {
-	ID      string
-	Source  string
-	Inputs  []string
-	Metrics []any
+	ID             string
+	Source         string
+	Inputs         []string
+	Metrics        []any
+	TimeoutSeconds int
 }
 
 type proposalFixture struct {
@@ -137,11 +138,15 @@ func (pf *proposalFixture) writePolicyArgs(specs []propCheckSpec, baselinePath s
 			pf.t.Fatalf("read rule source %s: %v", src, err)
 		}
 		ruleDigest := core.DigestBytes(ruleBytes)
+		timeoutSeconds := sp.TimeoutSeconds
+		if timeoutSeconds <= 0 {
+			timeoutSeconds = 10
+		}
 		chk := map[string]any{
 			"id": sp.ID, "module": "root", "analysis": "Java", "rule": "paid-only", "version": "1",
 			"source": src, "required": true, "scope": []string{"internal/core"},
 			"requires": []string{"Go 1.26"}, "argv": argv, "report": "json-v1",
-			"tests": false, "findingExits": []int{1}, "severity": "error", "timeoutSeconds": 10,
+			"tests": false, "findingExits": []int{1}, "severity": "error", "timeoutSeconds": timeoutSeconds,
 		}
 		if len(sp.Inputs) > 0 {
 			chk["inputs"] = sp.Inputs
