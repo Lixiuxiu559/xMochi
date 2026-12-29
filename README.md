@@ -6,50 +6,279 @@
 
 ## 安装
 
-> **首个 GitHub Release 发布前，在线安装不可用。** 安装脚本已随源码提供，但在首个正式 Release（非 draft、非 prerelease）及其预编译制品和 `checksums.txt` 发布之前，脚本会明确提示没有可用 Release/资产并以非零状态退出；不会降级下载不可信内容，也不会改动既有安装。
+> **首个 GitHub Release 发布前，在线安装不可用。** 安装脚本已随源码提供，但在首个正式 Release（非 draft、非 prerelease）及其预编译制品和 `checksums.txt` 发布之前，脚本会明确提示没有可用 Release/资产并以非零状态退出；不会降级下载不可信内容，也不会改动既有安装。首个正式 tag 发布后，`releases/latest/download` 路径会自动生效。
 
 ### 用户安装（无需安装 Go）
 
 用户安装的唯一方式是从仓库根运行一键脚本，脚本从 `Lixiuxiu559/xMochi` 的 GitHub Releases 下载**最新正式 Release** 中匹配当前平台/架构的预编译制品和 `checksums.txt`，校验 SHA-256 后安装到用户目录（无需管理员/root 权限）：
 
-- macOS / Linux：`./install.sh`（需要系统提供 `sh`、`curl` 或 `wget`、`tar`、`sha256sum` 或 `shasum`、`mktemp`）
-- Windows：`.\install.ps1`（PowerShell 5.1+）
+- macOS / Linux：`./install.sh`（需要系统提供 `sh`、`curl` 或 `wget`、`tar`、`sha256sum` 或 `shasum`、`mktemp`、`awk`；Windows 请使用 PowerShell 脚本）
+- Windows：`.\install.ps1`（PowerShell 5.1+，无需额外工具）
 
 默认从 `https://github.com/Lixiuxiu559/xMochi/releases/latest/download` 下载 `<asset>` 与 `checksums.txt`。默认安装位置：
 
 - macOS / Linux：`$HOME/.local/bin/xmochi`（可用 `XMOCHI_INSTALL_DIR` 覆盖）
 - Windows：`%LOCALAPPDATA%\Programs\xmochi\bin\xmochi.exe`（可用 `XMOCHI_INSTALL_DIR` 覆盖）
 
-脚本行为：下载和校验均在用户目录内的临时暂存区完成；校验通过后才创建目标目录、暂存同目录临时文件并原子替换（Windows 使用旧文件改名备份、失败回滚的策略）；校验或下载任一失败都会保留既有安装并给出非零退出码。支持重复安装/覆盖升级。安装完成后如果目标目录不在当前 `PATH` 中，会打印清晰的 PATH 提示；脚本不会自动修改 shell 配置、系统 `PATH` 或注册表，也不会提权。脚本不接受额外参数。
+脚本行为：下载和校验均在用户目录内的临时暂存区完成；`install.sh` 先检查归档只包含单一根文件 `xmochi` 并只提取该成员，`install.ps1` 直接检查 zip 只包含单一根文件 `xmochi.exe` 并只提取该条目，两者都严格拒绝校验和文件中的重复或非法规格条目。校验通过后才创建目标目录、暂存同目录临时文件并原子替换（Windows 上旧文件先改名备份、失败回滚；若旧文件正被运行中的 `xmochi.exe` 占用而无法立即删除，会保留备份并输出明确的 `warning`，退出 `xmochi` 后可手动清理）。下载、校验、归档或替换任一失败都会保留既有安装并以非零状态退出。支持重复安装/覆盖升级。安装成功后脚本会输出安装路径与 `sha256`，并在目标目录不在当前 `PATH` 时给出可直接复制的提示：macOS/Linux 的临时 `export PATH=...` 与写入 shell 配置的永久设置说明，Windows 会话级 `$env:PATH=...` 与永久用户 PATH 设置说明；脚本不会自动修改 shell 配置、系统 `PATH` 或注册表，也不会提权。按提示配置后请重开终端（或执行会话级命令）并运行 `xmochi version` 确认。脚本不接受额外参数。
 
 本地隔离测试或自托管镜像可用 `XMOCHI_RELEASE_BASE_URL` 覆盖下载基址（默认仍为上面的公开 Releases 地址），该环境变量只改变基础 URL，脚本仍执行相同的资产命名、SHA-256 校验与安装流程。
 
 ### 支持的平台、架构与制品命名
 
-当前源码实际支持的构建目标是 macOS/Linux 的 `amd64` 与 `arm64`（Linux 仅完成交叉构建验证，运行时未在本环境实测；Windows 当前不是可构建目标）。统一制品命名：
+当前源码支持以下六个正式构建目标（macOS/Linux 为 `tar.gz`，Windows 为 `zip`）。统一制品命名与验证状态：
 
 | 平台（`<os>`） | 架构（`<arch>`） | 制品文件 | 状态 |
 | --- | --- | --- | --- |
-| macOS（`darwin`） | `arm64` | `xmochi_darwin_arm64.tar.gz` | 构建并在 macOS arm64 本机验证 |
-| macOS（`darwin`） | `amd64` | `xmochi_darwin_amd64.tar.gz` | 交叉构建验证，未在 Intel Mac 上运行实测 |
-| Linux（`linux`） | `arm64` | `xmochi_linux_arm64.tar.gz` | 交叉构建验证，未在 Linux 上运行实测 |
-| Linux（`linux`） | `amd64` | `xmochi_linux_amd64.tar.gz` | 交叉构建验证，未在 Linux 上运行实测 |
-| Windows（`windows`） | — | 预留 `xmochi_windows_<arch>.zip` | **当前不支持**：源码使用 POSIX 进程/文件 API，尚不能构建 Windows 二进制，因此首个 Release 不会提供 Windows 制品；`install.ps1` 已按统一命名和校验规则提供 Windows 安装流程，但在缺少 Windows 制品时会明确报错退出且不改动现有安装，且未在 Windows 实机实测 |
+| macOS（`darwin`） | `arm64` | `xmochi_darwin_arm64.tar.gz` | 构建、Go 测试与 CLI/安装/自更新在 macOS arm64 原生验证 |
+| macOS（`darwin`） | `amd64` | `xmochi_darwin_amd64.tar.gz` | 六目标交叉构建验证，未在 Intel Mac 上原生运行 |
+| Linux（`linux`） | `amd64` | `xmochi_linux_amd64.tar.gz` | 交叉构建验证，并在 Ubuntu 22.04 x86_64 原生运行 CLI、安装脚本与自更新验证 |
+| Linux（`linux`） | `arm64` | `xmochi_linux_arm64.tar.gz` | 六目标交叉构建验证，未在 Linux arm64 上原生运行 |
+| Windows（`windows`） | `amd64` | `xmochi_windows_amd64.zip` | 构建、Go 测试（含进程树、文件锁、路径/重解析点、自更新与缓存原生测试）及 CLI/安装/自更新在 Windows x64 原生验证 |
+| Windows（`windows`） | `arm64` | `xmochi_windows_arm64.zip` | 六目标交叉构建验证，未在 Windows arm64 上原生运行 |
 
-归档根目录包含单一可执行文件 `xmochi`（Windows 预留为 `xmochi.exe`）。`checksums.txt` 每行格式为：
+归档根仅包含单一可执行文件（Unix 为 `xmochi` 并保留可执行位，Windows 为 `xmochi.exe`）。`checksums.txt` 恰好包含六个制品条目，按文件名排序，每行格式为：
 
 ```text
-<64位十六进制SHA-256>  <制品文件名>
+<64位小写十六进制SHA-256>  <制品文件名>
 ```
 
-（SHA-256 支持大小写十六进制，文件名前的 `*` 可选；每个文件必须且只能出现一次。）遇到不支持的操作系统/架构、无正式 Release、无匹配平台/架构资产或校验和缺失/不匹配时，两个安装脚本都会明确报错并以非零状态退出，已有安装保持不变。
+（解析时 SHA-256 支持大小写十六进制、文件名前的 `*` 可选，但同一文件名不得重复，不接受带路径分隔符或非法的文件名。）遇到不支持的操作系统/架构、无正式 Release、无匹配平台/架构资产或校验和缺失/不匹配时，两个安装脚本都会明确报错并以非零状态退出，已有安装保持不变。
+
+### 快速开始：初始化与首个真实检查
+
+以下步骤在已安装 `xmochi` 且命令可在 `PATH` 找到的终端运行（若安装脚本提示目录不在 `PATH`，先执行它输出的 `export PATH=...` 或 `$env:PATH=...` 命令，并确认 `xmochi version` 成功）。示例在用户主目录创建 `xmochi-demo` 项目，包含真实项目配置、受保护策略与生产者登记，以及一个小型检查工具；工具扫描 `src` 下的文件并在 `json-v1` 报告中列出包含 `refund(order)` 的行。示例会写入用户状态目录的 `trust.json` 与 `registry/demo/local-demo.json`：若你已有其他 xMochi 项目，请先备份 `trust.json` 或手动把 `demo` 条目合并进去，不要覆盖已有项目；同时确保 `~/xmochi-demo` 尚不存在。
+
+```sh
+DEMO="$HOME/xmochi-demo"
+mkdir "$DEMO"
+mkdir -p "$DEMO/src" "$DEMO/rules" "$DEMO/tools" "$DEMO/.xmochi"
+cd "$DEMO"
+cat > go.mod <<'EOF'
+module example.com/xmochi-demo
+
+go 1.26
+EOF
+cat > src/order.txt <<'EOF'
+order 1001: paid=true
+action: apply discount
+EOF
+cat > rules/rule.txt <<'EOF'
+# refund-guard
+Lines containing refund(order) must be guarded by a paid-order check.
+EOF
+cat > tools/check.sh <<'SCRIPT'
+#!/bin/sh
+set -eu
+find src -type f -print | LC_ALL=C sort | awk '
+function esc(s) { gsub(/\\/, "\\\\", s); gsub(/"/, "\\\"", s); return s }
+{
+  path = $0
+  covered = covered (covered == "" ? "" : ",") "\"" esc(path) "\""
+  n = 0
+  while ((getline line < path) > 0) {
+    n++
+    pos = index(line, "refund(order)")
+    if (pos > 0) {
+      count++
+      if (findings != "") findings = findings ","
+      findings = findings "{\"path\":\"" esc(path) "\",\"line\":" n ",\"column\":" pos ",\"severity\":\"error\",\"object\":\"Order.refund()\",\"anchor\":\"refund(order)\",\"context\":\"unconditional\",\"syntaxEvidence\":true,\"basis\":\"refund(order) without a paid guard\",\"fix\":\"guard the refund with a paid-order check or remove the call\"}"
+    }
+  }
+  close(path)
+}
+END {
+  printf "{\"schema\":1,\"complete\":true,\"analysis\":\"Text\",\"rule\":\"refund-guard\",\"version\":\"1\",\"tool\":\"demo-check@1\",\"environment\":[],\"covered\":[%s],\"total\":%d,\"findings\":[%s],\"metrics\":[]}\n", covered, count, findings
+  exit (count > 0 ? 1 : 0)
+}'
+SCRIPT
+chmod 755 tools/check.sh
+cat > .xmochi/project.json <<'JSON'
+{
+  "schema": 1,
+  "project": "demo",
+  "target": null,
+  "modules": [{"id": "root", "root": ".", "dependsOn": []}],
+  "checks": [{
+    "id": "refund-guard",
+    "module": "root",
+    "analysis": "Text",
+    "rule": "refund-guard",
+    "version": "1",
+    "source": "rules/rule.txt",
+    "required": true,
+    "scope": ["src"],
+    "argv": ["sh", "tools/check.sh"],
+    "inputs": ["rules/rule.txt", "tools/check.sh"],
+    "report": "json-v1",
+    "tests": false,
+    "findingExits": [1],
+    "severity": "error",
+    "timeoutSeconds": 30
+  }]
+}
+JSON
+xmochi version
+xmochi --json init --project demo > init.json
+DIGEST=$(sed -n 's/.*"planDigest":"\([^"]*\)".*/\1/p' init.json)
+printf 'planDigest: %s\n' "$DIGEST"
+xmochi --json init --apply "$DIGEST" --project demo
+ROOT=$(pwd -P)
+if command -v sha256sum >/dev/null 2>&1; then
+  RULE_DIGEST=$(sha256sum rules/rule.txt | awk '{print $1}')
+else
+  RULE_DIGEST=$(shasum -a 256 rules/rule.txt | awk '{print $1}')
+fi
+case "$(uname -s)" in
+  Darwin) STATE="$HOME/Library/Application Support/xmochi" ;;
+  *) STATE="${XDG_CONFIG_HOME:-$HOME/.config}/xmochi" ;;
+esac
+mkdir -p "$STATE/registry/demo"
+chmod 700 "$STATE" "$STATE/registry" "$STATE/registry/demo"
+cat > "$STATE/trust.json" <<JSON
+{
+  "schema": 1,
+  "projects": {
+    "demo": {
+      "root": "$ROOT",
+      "producer": "local-demo",
+      "profile": "demo-v1",
+      "identityVersion": "1",
+      "checks": {
+        "refund-guard": {
+          "argv": ["sh", "tools/check.sh"],
+          "tool": "demo-check@1",
+          "adapter": "json@1",
+          "ruleDigest": "$RULE_DIGEST"
+        }
+      }
+    }
+  }
+}
+JSON
+cat > "$STATE/registry/demo/local-demo.json" <<'JSON'
+{"schema":1,"project":"demo","producer":"local-demo","generation":1,"enabled":true,"checks":["refund-guard"],"profile":"demo-v1","maxAgeSeconds":3600,"revokedRuns":[]}
+JSON
+chmod 600 "$STATE/trust.json" "$STATE/registry/demo/local-demo.json"
+xmochi --json check --full
+printf 'check clean exit: %s\n' "$?"
+printf 'refund(order)\n' >> src/order.txt
+xmochi --json check --full
+printf 'check violation exit: %s\n' "$?"
+rm -f init.json
+```
+
+预期结果：`xmochi version` 输出 `xmochi <version>`；`init` 预览返回 `status: "pass"` 与稳定的 `planDigest`，`--apply` 退出 0（配置已一致时 `applied` 为 `false`）；第一次 `check --full` 退出码为 `0`，报告状态 `pass` 且检查项 `state` 为 `clean`；追加 `refund(order)` 后第二次 `check --full` 退出码为 `1`，状态 `violation`、原因 `new_error`，并给出 `issues` 中的违规位置、依据与修复建议。`check` 退出码含义：`0` 通过、`1` 存在阻断性违规、`2` 未完成/用法或配置问题。清理演示项目：`rm -rf "$HOME/xmochi-demo"`；如需移除演示状态，只删除 `$STATE/registry/demo` 与 `trust.json` 中的 `demo` 条目（不要删除整个状态目录，可能包含其他项目）。
+
+Windows（PowerShell 5.1+）：
+
+```powershell
+$Demo = Join-Path $env:USERPROFILE 'xmochi-demo'
+New-Item -ItemType Directory -Path $Demo -ErrorAction Stop | Out-Null
+New-Item -ItemType Directory -Path (Join-Path $Demo 'src'), (Join-Path $Demo 'rules'), (Join-Path $Demo 'tools'), (Join-Path $Demo '.xmochi') -Force | Out-Null
+Set-Location $Demo
+$Utf8 = New-Object System.Text.UTF8Encoding($false)
+[IO.File]::WriteAllText((Join-Path $Demo 'go.mod'), "module example.com/xmochi-demo`n`ngo 1.26`n", $Utf8)
+[IO.File]::WriteAllText((Join-Path $Demo 'src\order.txt'), "order 1001: paid=true`naction: apply discount`n", $Utf8)
+[IO.File]::WriteAllText((Join-Path $Demo 'rules\rule.txt'), "# refund-guard`nLines containing refund(order) must be guarded by a paid-order check.`n", $Utf8)
+[IO.File]::WriteAllText((Join-Path $Demo 'tools\check.ps1'), @'
+$ErrorActionPreference = 'Stop'
+$files = @(Get-ChildItem -LiteralPath 'src' -Recurse -File | Sort-Object FullName)
+$root = (Get-Location).Path
+$covered = @()
+$findings = @()
+foreach ($f in $files) {
+    $rel = $f.FullName.Substring($root.Length + 1).Replace('\', '/')
+    $covered += $rel
+    $lines = @(Get-Content -LiteralPath $f.FullName)
+    for ($i = 0; $i -lt $lines.Count; $i++) {
+        $line = [string]$lines[$i]
+        $idx = $line.IndexOf('refund(order)', [System.StringComparison]::Ordinal)
+        if ($idx -ge 0) {
+            $findings += [ordered]@{ path = $rel; line = $i + 1; column = $idx + 1; severity = 'error'; object = 'Order.refund()'; anchor = 'refund(order)'; context = 'unconditional'; syntaxEvidence = $true; basis = 'refund(order) without a paid guard'; fix = 'guard the refund with a paid-order check or remove the call' }
+        }
+    }
+}
+$report = [ordered]@{ schema = 1; complete = $true; analysis = 'Text'; rule = 'refund-guard'; version = '1'; tool = 'demo-check@1'; environment = @(); covered = @($covered); total = $findings.Count; findings = @($findings); metrics = @() }
+$json = $report | ConvertTo-Json -Depth 8 -Compress
+[Console]::Out.Write($json + [Environment]::NewLine)
+if ($findings.Count -gt 0) { exit 1 }
+exit 0
+'@, $Utf8)
+[IO.File]::WriteAllText((Join-Path $Demo '.xmochi\project.json'), @'
+{
+  "schema": 1,
+  "project": "demo",
+  "target": null,
+  "modules": [{"id": "root", "root": ".", "dependsOn": []}],
+  "checks": [{
+    "id": "refund-guard",
+    "module": "root",
+    "analysis": "Text",
+    "rule": "refund-guard",
+    "version": "1",
+    "source": "rules/rule.txt",
+    "required": true,
+    "scope": ["src"],
+    "argv": ["powershell.exe", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", "tools/check.ps1"],
+    "inputs": ["rules/rule.txt", "tools/check.ps1"],
+    "report": "json-v1",
+    "tests": false,
+    "findingExits": [1],
+    "severity": "error",
+    "timeoutSeconds": 30
+  }]
+}
+'@, $Utf8)
+xmochi version
+cmd /c "xmochi --json init --project demo > init.json"
+$Digest = (Get-Content -Raw -Encoding UTF8 -LiteralPath init.json | ConvertFrom-Json).planDigest
+Write-Output "planDigest: $Digest"
+xmochi --json init --apply $Digest --project demo
+$Root = (Get-Location).Path
+$RuleDigest = (Get-FileHash -Algorithm SHA256 -LiteralPath (Join-Path $Demo 'rules\rule.txt')).Hash.ToLowerInvariant()
+$State = Join-Path $env:APPDATA 'xmochi'
+$Registry = Join-Path $State 'registry\demo'
+New-Item -ItemType Directory -Path $Registry -Force | Out-Null
+$Trust = [ordered]@{
+  schema = 1
+  projects = [ordered]@{
+    demo = [ordered]@{
+      root = $Root
+      producer = 'local-demo'
+      profile = 'demo-v1'
+      identityVersion = '1'
+      checks = [ordered]@{
+        'refund-guard' = [ordered]@{
+          argv = @('powershell.exe', '-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', 'tools/check.ps1')
+          tool = 'demo-check@1'
+          adapter = 'json@1'
+          ruleDigest = $RuleDigest
+        }
+      }
+    }
+  }
+}
+[IO.File]::WriteAllText((Join-Path $State 'trust.json'), (($Trust | ConvertTo-Json -Depth 8) + "`n"), $Utf8)
+[IO.File]::WriteAllText((Join-Path $Registry 'local-demo.json'), @'
+{"schema":1,"project":"demo","producer":"local-demo","generation":1,"enabled":true,"checks":["refund-guard"],"profile":"demo-v1","maxAgeSeconds":3600,"revokedRuns":[]}
+'@ + "`n", $Utf8)
+xmochi --json check --full
+Write-Output "check clean exit: $LASTEXITCODE"
+Add-Content -LiteralPath (Join-Path $Demo 'src\order.txt') -Value 'refund(order)' -Encoding Ascii
+xmochi --json check --full
+Write-Output "check violation exit: $LASTEXITCODE"
+Remove-Item -LiteralPath (Join-Path $Demo 'init.json') -Force
+```
+
+预期结果与 macOS/Linux 相同：`xmochi version` 输出版本；两次 `init` 退出 0 并显示 `planDigest`；第一次 `check --full` 退出码 `0`（`status: "pass"`），追加 `refund(order)` 后第二次退出码 `1`（`status: "violation"`、`reasons: ["new_error"]`）。清理演示项目：`Remove-Item -Recurse -Force (Join-Path $env:USERPROFILE 'xmochi-demo')`；如需移除演示状态，只删除 `$env:APPDATA\xmochi\registry\demo` 与 `$env:APPDATA\xmochi\trust.json` 中的 `demo` 条目，不要删除整个状态目录。
 
 ### 从源码构建（开发者）
 
-需要 Go 1.26 或更高版本（`go.mod` 声明 `go 1.26`；本候选使用 `go1.26.6 darwin/arm64` 验证）。项目只使用 Go 标准库，没有第三方 Go 模块依赖，因此没有 `go.sum`。在仓库根执行：
+需要 Go 1.26 或更高版本（`go.mod` 声明 `go 1.26`；本候选使用 `go1.26.6` 在 macOS arm64 与 Windows x64 原生验证）。项目只使用 Go 标准库，没有第三方 Go 模块依赖，因此没有 `go.sum`。在仓库根执行：
 
 ```sh
-go build -o xmochi ./cmd/xmochi
+go build -o xmochi ./cmd/xmochi        # Windows PowerShell: go build -o xmochi.exe ./cmd/xmochi
 go vet ./...
 go test ./...
 ```
@@ -62,7 +291,17 @@ go build -ldflags "-X github.com/Lixiuxiu559/xMochi/internal/core.Version=v1.2.3
 # 输出：xmochi v1.2.3
 ```
 
-`dev` 或其他非语义版本属于开发/不可比较版本：`xmochi version` 会如实显示 `dev`，自动更新检查不会发起查询，显式 `xmochi update` 会以 `incomparable_version` 明确失败且不替换当前可执行文件。开发者测试还需 Git、Go 编译器（测试内构建合成夹具工具）、POSIX `/bin/sh` 以及 `python3`（外部解释器/进程夹具）；所有测试使用 `t.TempDir()` 内的临时目录/合成 Git 仓库与本地 Git 配置，不访问外网（更新/脚本测试仅使用本地回环模拟源）、不依赖工作区内部仓库或用户全局 Git 配置。当前测试只在 macOS arm64 上实际运行验证。
+`dev` 或其他非语义版本属于开发/不可比较版本：`xmochi version` 会如实显示 `dev`，自动更新检查不会发起查询，显式 `xmochi update` 会以 `incomparable_version` 明确失败且不替换当前可执行文件。开发测试需要 Go 编译器与 Git（Git 集成测试在临时目录创建合成仓库并使用隔离的本地 Git 配置，不读取用户全局 Git 配置）；部分外部解释器夹具需要 `python3`，在缺少真实 `python3` 的平台会跳过（Windows 另有 PowerShell 原生夹具覆盖同一执行清单/脚本路径）。所有测试使用 `t.TempDir()` 内的临时目录/合成 Git 仓库，不访问外网（更新/安装脚本测试使用本地回环或 `file://` 模拟源），不依赖工作区内部仓库。`.github/workflows/ci.yml` 在 Linux、macOS、Windows 上执行 `go build ./...`、`go vet ./...`、`go test ./... -count=1`、`install.sh` 语法检查、`install.ps1` 解析检查及六目标交叉打包校验。
+
+维护者可在本地校验正式版打包（与 `.github/workflows/release.yml` 使用同一脚本，仅接受正式 `vX.Y.Z` tag）：
+
+```sh
+go run ./scripts/release check-tag v0.1.0
+go run ./scripts/release build --tag v0.1.0 --out dist
+go run ./scripts/release verify --tag v0.1.0 --dir dist
+```
+
+`build` 只在全部六目标构建、打包、校验和与原生平台 `version` 注入验证通过后生成输出目录；失败不会留下半成品。`verify` 可独立检查命名、归档布局、校验和与版本注入。标签推送触发的发布工作流会先构建校验，再在 `contents: write` 权限的发布 job 中创建 draft、上传全部资产并核对外，最后才发布正式 Release；失败会清理 draft。
 
 ## 命令
 
@@ -86,19 +325,20 @@ xmochi help | --help | -h
   - 当前版本等于最新正式版：结果 `up_to_date`，退出 0，不下载。
   - 当前版本更高：结果 `local_newer`，退出 0，不降级。
   - 当前版本不可比较（如 `dev`）：原因码 `incomparable_version`，退出 2，不发起网络请求也不替换文件。
-  - 当前平台不受支持：原因码 `unsupported_platform`，退出 2，不替换文件。
+  - 当前平台不受支持：原因码 `unsupported_platform`，退出 2，不替换文件（支持平台为 `darwin`/`linux`/`windows` 的 `amd64`/`arm64`）。
   - 无正式 Release（含 draft/prerelease 或 404）：原因码 `no_release`；无匹配平台资产/校验和：`asset_unavailable`；校验和格式错误：`checksum_invalid`；SHA-256 不匹配：`checksum_mismatch`；下载失败：`download_failed`；归档无效：`invalid_asset`；替换失败：`replace_failed`。以上均退出 2，保留现有安装。
-  - 需要更新时只从**已解析的固定版本 tag** 下载 `xmochi_<os>_<arch>.tar.gz` 与该 tag 对应的 `checksums.txt`，校验 SHA-256 后解出可执行文件；定位并替换**当前实际运行的可执行文件路径**（解析符号链接后的真实路径），不会改错到其他目录的副本。替换前先在目标同目录暂存并校验；Unix 使用同目录原子改名替换并保留原可执行权限，替换后重新读取目标文件核对 SHA-256 与权限，失败则回滚旧文件；Windows 逻辑采用旧文件改名备份、放入新文件、失败回滚，旧文件被占用无法删除时给出明确待处理提示（未在 Windows 实测）。全程不提权、不执行远程脚本、不通过 `curl | sh` 安装。
+  - 需要更新时只从**已解析的固定版本 tag** 下载 `xmochi_<os>_<arch>.tar.gz`（Windows 为 `xmochi_windows_<arch>.zip`）与该 tag 对应的 `checksums.txt`，校验 SHA-256 后安全解出可执行文件；定位并替换**当前实际运行的可执行文件路径**（解析符号链接后的真实路径；Windows 同时处理盘符/大小写/符号链接），不会改错到其他目录的副本。替换前先在目标同目录暂存并校验；Unix 使用同目录原子改名替换并保留原可执行权限，替换后重新读取目标文件核对 SHA-256 与权限，失败则回滚旧文件。Windows 上先将运行中的旧 `xmochi.exe` 改名备份、放入新文件并重新校验，失败则回滚；成功时若旧文件仍被运行中的进程占用而无法删除，会在结果中返回明确的 `warning`（JSON 的 `warning` 字段 / 终端 stderr 提示）并保留 `.xmochi-old-*` 备份文件，退出 `xmochi` 后可手动删除该备份。全程不提权、不执行远程脚本、不通过 `curl | sh` 安装。
   - JSON 输出字段包括 `schema/command/run/status/exit/reasons/currentVersion/latestVersion/result/message`，更新成功时附加 `asset/installedPath/checksum`（`checksum` 为已校验的下载制品 SHA-256），有清理提示时附加 `warning`；`result` 为 `updated`、`up_to_date`、`local_newer` 或 `failed`。
 
 ### 自动更新提示
 
-仅面向普通交互终端默认启用，并满足以下边界：
+仅面向普通交互终端默认启用（macOS/Linux 的字符设备终端，以及 Windows 的真实控制台/ConPTY 控制台句柄；管道、重定向文件与 `NUL`/`/dev/null` 均视为非交互），并满足以下边界：
 
-- 每 **24 小时最多查询一次**；时间戳与最近版本缓存在用户缓存目录 `os.UserCacheDir()/xmochi/update-check.json`（权限 `0600`，仅保存 `checkedAt` 与可选 `latestVersion`，不保存任何项目或业务数据）。
-- 使用短超时（2 秒）且在命令执行后尽力尝试；查询、缓存读写或展示任何失败都**静默忽略**，不改变原命令退出码和标准输出。
+- 每 **24 小时最多查询一次**；时间戳与最近版本缓存在用户缓存目录 `os.UserCacheDir()/xmochi/update-check.json`（Windows 为 `%LocalAppData%\xmochi`；Unix 目录权限 `0700`、文件 `0600`，Windows 验证并收紧为仅当前用户与系统/管理员可写的受保护 ACL），仅保存 `checkedAt` 与可选 `latestVersion`，不保存任何项目或业务数据。
+- 使用跨进程非阻塞排他文件锁协调并发调用：macOS/Linux 使用 `flock`，Windows 使用 `LockFileEx`，锁文件为缓存目录内的 `update-check.lock`；取锁失败或争用会静默跳过。取得锁后复读 24 小时缓存，并在发起网络请求**之前**先持久记录本次检测时间；缓存写入或替换失败时静默跳过（零请求、零提醒），请求后写缓存失败也不提醒。Windows 上缓存替换使用同类原子写入与目标占用重试，循环/重解析点路径会被拒绝。
+- 使用短超时（2 秒）且在命令执行后尽力尝试；查询、缓存读写、锁或展示任何失败都**静默忽略**，不改变原命令退出码和标准输出。
 - 仅当最新正式 Release 的语义版本**高于**当前版本时，向 **stderr** 输出一行提醒并提示运行 `xmochi update`；不自动安装。
-- 以下情况**禁止**自动查询：CI 环境（`CI`、`GITHUB_ACTIONS`、`GITLAB_CI`、`TRAVIS`、`CIRCLECI`、`BUILDKITE`、`JENKINS_URL`、`TEAMCITY_VERSION`、`TF_BUILD`、`APPVEYOR`、`CODEBUILD_BUILD_ID` 等非空）、非交互终端（stdout 与 stderr 均不是交互终端，包括管道、重定向文件或 `/dev/null`）、任意位置带 `--json` 的调用、开发/非语义版本、`XMOCHI_NO_UPDATE_CHECK=1`，以及 `update`、`help`/`--help`/`-h`、未知命令等路径。
+- 以下情况**禁止**自动查询：CI 环境（`CI`、`GITHUB_ACTIONS`、`GITLAB_CI`、`TRAVIS`、`CIRCLECI`、`BUILDKITE`、`JENKINS_URL`、`TEAMCITY_VERSION`、`TF_BUILD`、`APPVEYOR`、`CODEBUILD_BUILD_ID` 等非空）、非交互终端、任意位置带 `--json` 的调用、开发/非语义版本、`XMOCHI_NO_UPDATE_CHECK=1`，以及 `update`、`help`/`--help`/`-h`、未知命令等路径。显式 `xmochi update` 完全绕过自动检查缓存与锁。非 macOS/Linux/Windows 平台静默跳过。
 - 查询只访问公开 Release 元数据地址，不携带项目路径、配置、令牌或其他项目/业务信息。测试/隔离环境可用 `XMOCHI_UPDATE_API_URL`（release 元数据 JSON 地址）与 `XMOCHI_RELEASE_DOWNLOAD_BASE_URL`（固定 tag 制品下载基址，默认 `https://github.com/Lixiuxiu559/xMochi/releases/download`）覆盖上述地址；默认仍为公开 GitHub 地址。
 
 ### init
@@ -226,10 +466,11 @@ xmochi help | --help | -h
 
 ## 已知边界与未实现项
 
-- **首个 GitHub Release 尚未发布**：在线一键安装与更新源在首个正式 Release 发布预编译制品和 `checksums.txt` 前不可用；安装与更新脚本会明确失败并保留既有安装。本文档不声明任何已发布版本号或可用下载地址。
+- **首个 GitHub Release 尚未发布**：在线一键安装与更新源在首个正式 Release 发布预编译制品和 `checksums.txt` 前不可用；安装与更新脚本会明确失败并保留既有安装。本文档不声明任何已发布版本号或可用下载地址。真实 GitHub Releases/API 网络路径未在本次本地验证中执行（以本地回环/`file://` 模拟源替代）；GitHub Actions 工作流已随源码提供并通过本地 YAML/静态检查与等价命令校验，但尚未在 GitHub 上实际运行，首次推送后的真实运行结果待验证。
+- 平台验证范围：macOS arm64 原生通过构建、Go 测试、CLI/安装/自更新与自动提示验证；Windows x64 原生通过构建、Go 测试、CLI/安装/自更新与真实交互控制台自动提示验证；Linux amd64 通过交叉构建并在 Ubuntu 22.04 x86_64 原生运行 CLI、`install.sh` 与 `xmochi update` 验证（未在 Linux 主机运行完整 Go 测试套件，CI 工作流将在 Ubuntu runner 上执行）；`darwin/amd64`、`linux/arm64`、`windows/arm64` 仅完成六目标交叉构建与归档/校验和/内嵌版本检查，未在对应架构原生运行。Windows 上依赖真实 `python3` 的少数外部解释器测试夹具在未安装 Python 时跳过，另有 Windows 原生 PowerShell 等价夹具覆盖。
 - `baseline propose` 只生成供人工审核的本机候选（私有状态目录内），未实现正式基线发布、维护者审核或恢复协议；`check` 只读正式基线，候选无豁免效力。
 - SonarQube 远端扫描/上传、在途撤销、CI 集成与 `baseline` 发布/恢复设施未实现；`sonar` 仅提供本地离线登记、绑定与状态判定。
 - 原生报告适配器目前支持 `json-v1`；未实现依赖外部分析器原生格式的适配器，也不自动安装分析器。
-- 当前仅在 macOS arm64 上完成构建、测试和 CLI 冒烟验证；Linux amd64/arm64 仅做交叉构建验证，未在 Linux 主机运行测试；Windows 当前无法构建（依赖 POSIX 进程/文件 API），`install.ps1` 和 `xmochi update` 的 Windows 文件占用分支未在 Windows 实机验证。
-- 受信策略、生产者登记和基线采用本地文件布局，依赖操作系统文件权限；MVP 未实现正式发布主机、锁恢复、独立审计链、Windows/Linux 运行验证。
+- 受信策略、生产者登记和基线采用本地文件布局，依赖操作系统文件权限；Linux/macOS 使用 `O_NOFOLLOW`/目录身份核验与 POSIX 权限位，Windows 使用重解析点拒绝、相对根句柄打开、目录身份核验与仅当前用户/系统/管理员可写的受保护 ACL，并用 Job Object 约束子进程树。Windows 上更新正在运行的 `xmochi.exe` 后若旧备份暂时无法删除，会保留 `.xmochi-old-*` 文件并给出 `warning`，需在退出后手动清理。MVP 未实现正式发布主机、锁恢复、独立审计链。
 - 自动更新提示与显式更新只访问公开 GitHub Release 元数据/正式制品；不支持预发布版本，不发送项目数据，不自动安装，不修改用户 shell 配置或系统 `PATH`，不提权。
+- 项目测试需要 Go 编译器与 Git；部分历史夹具使用可选的 `python3`，在缺少时会按平台跳过；用户安装入口仅为一键安装脚本，开发者可直接从源码构建。

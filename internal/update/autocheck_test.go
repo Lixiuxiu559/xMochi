@@ -95,9 +95,10 @@ func TestAutoCheckPromptCacheAnd24HourLimit(t *testing.T) {
 	if strings.Contains(string(raw), base) || cached["latestVersion"] != "v1.2.0" {
 		t.Fatalf("cache contains unexpected data: %s", raw)
 	}
-	if fi, _ := os.Lstat(cachePath); fi == nil || fi.Mode().Perm() != 0o600 {
-		t.Fatalf("cache permissions wrong: %v", fi)
+	if fi, _ := os.Lstat(cachePath); fi == nil || !fi.Mode().IsRegular() {
+		t.Fatalf("cache file missing: %v", fi)
 	}
+	assertPrivatePathMode(t, cachePath, 0o600)
 
 	// Within 24 hours: no request and no repeated reminder.
 	stderr.Reset()
@@ -306,13 +307,15 @@ func TestAutoCheckFreshCacheAfterLockAndPrivateModes(t *testing.T) {
 		t.Fatalf("fresh cache after lock must skip request/prompt: hits=%d stderr=%q", hits, stderr.String())
 	}
 	fi, err := os.Lstat(cacheDir)
-	if err != nil || !fi.IsDir() || fi.Mode().Perm() != 0o700 {
-		t.Fatalf("cache dir permissions not tightened to 0700: %v %v", fi, err)
+	if err != nil || !fi.IsDir() {
+		t.Fatalf("cache dir missing: %v %v", fi, err)
 	}
+	assertPrivatePathMode(t, cacheDir, 0o700)
 	lfi, err := os.Lstat(filepath.Join(cacheDir, checkLockFileName))
-	if err != nil || !lfi.Mode().IsRegular() || lfi.Mode().Perm() != 0o600 {
-		t.Fatalf("lock file must be regular 0600: %v %v", lfi, err)
+	if err != nil || !lfi.Mode().IsRegular() {
+		t.Fatalf("lock file must be regular: %v %v", lfi, err)
 	}
+	assertPrivatePathMode(t, filepath.Join(cacheDir, checkLockFileName), 0o600)
 }
 
 func TestAutoCheckRecordsCheckTimeBeforeRequest(t *testing.T) {

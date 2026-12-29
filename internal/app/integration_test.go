@@ -5,6 +5,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"sort"
 	"strings"
 	"testing"
@@ -14,6 +15,31 @@ import (
 	"github.com/Lixiuxiu559/xMochi/internal/app"
 	"github.com/Lixiuxiu559/xMochi/internal/core"
 )
+
+func testExeName(name string) string {
+	if runtime.GOOS == "windows" {
+		return name + ".exe"
+	}
+	return name
+}
+
+func refundCheckRel() string {
+	return "tools/" + testExeName("refund-check")
+}
+
+func normalizeExecManifest(m map[string]string) map[string]string {
+	if m == nil {
+		return nil
+	}
+	out := make(map[string]string, len(m))
+	for k, v := range m {
+		if filepath.IsAbs(k) {
+			k = filepath.ToSlash(k)
+		}
+		out[k] = v
+	}
+	return out
+}
 
 const toolSource = `package main
 
@@ -276,7 +302,7 @@ func newHarness(t *testing.T) *harness {
 	logPath := filepath.Join(base, "count.log")
 	toolSrcPath := filepath.Join(base, "toolsrc", "main.go")
 	writeFile(t, toolSrcPath, toolSource, 0o600)
-	toolBin := filepath.Join(root, "tools", "refund-check")
+	toolBin := filepath.Join(root, "tools", testExeName("refund-check"))
 	if err := os.MkdirAll(filepath.Dir(toolBin), 0o755); err != nil {
 		t.Fatal(err)
 	}
@@ -303,7 +329,7 @@ func newHarness(t *testing.T) *harness {
 		"checks": []any{map[string]any{
 			"id": "refund", "module": "root", "analysis": "Java", "rule": "paid-only", "version": "1",
 			"source": "rules/refund.md", "required": true, "scope": []string{"src"}, "requires": []string{"Go 1.26"},
-			"argv": argv, "inputs": []string{"tools/refund-check"}, "report": "json-v1",
+			"argv": argv, "inputs": []string{refundCheckRel()}, "report": "json-v1",
 			"tests": false, "findingExits": []int{1}, "severity": "error", "timeoutSeconds": 10,
 		}},
 	}
@@ -342,7 +368,7 @@ func newHarness(t *testing.T) *harness {
 }
 
 func (h *harness) argv(extra ...string) []string {
-	args := []string{"tools/refund-check"}
+	args := []string{refundCheckRel()}
 	args = append(args, extra...)
 	if len(extra) == 0 {
 		args = append(args, "--json")
@@ -381,7 +407,7 @@ func (h *harness) writeConfig(extraArgv []string, timeout int) {
 		"checks": []any{map[string]any{
 			"id": "refund", "module": "root", "analysis": "Java", "rule": "paid-only", "version": "1",
 			"source": "rules/refund.md", "required": true, "scope": []string{"src"}, "requires": []string{"Go 1.26"},
-			"argv": argv, "inputs": []string{"tools/refund-check"}, "report": "json-v1",
+			"argv": argv, "inputs": []string{refundCheckRel()}, "report": "json-v1",
 			"tests": false, "findingExits": []int{1}, "severity": "error", "timeoutSeconds": timeout,
 		}},
 	}
@@ -598,7 +624,7 @@ func TestCheckRealToolRepairReuseStaleTimeoutUntrustedDuplicate(t *testing.T) {
 	}
 	writeFile(t, h.cfgPath, string(cfgOrig), 0o644)
 	// 6. Duplicate JSON keys in native report -> duplicate_key, exit 2, no sealed receipt.
-	dupArgv := []string{"tools/refund-check", "--duplicate"}
+	dupArgv := []string{refundCheckRel(), "--duplicate"}
 	h.writeConfig(dupArgv, 10)
 	// re-write trust via helper already done; source currently violating+comment.
 	dup := h.check(app.CheckRequest{})
@@ -609,10 +635,10 @@ func TestCheckRealToolRepairReuseStaleTimeoutUntrustedDuplicate(t *testing.T) {
 		t.Fatalf("duplicate report must not publish receipt, sealed=%d", h.sealedCount())
 	}
 	// restore config/tool before timeout test
-	h.writeConfig([]string{"tools/refund-check", "--json"}, 10)
+	h.writeConfig([]string{refundCheckRel(), "--json"}, 10)
 	writeFile(t, h.srcPath, fixedSource, 0o644)
 	// 7. Timeout abnormal block.
-	h.writeConfig([]string{"tools/refund-check", "--hang"}, 1)
+	h.writeConfig([]string{refundCheckRel(), "--hang"}, 1)
 	start := time.Now()
 	to := h.check(app.CheckRequest{})
 	if to.Exit != 2 || to.Items[0].State != "incomplete" || to.Items[0].Reason == nil || *to.Items[0].Reason != "timeout" {
@@ -622,7 +648,7 @@ func TestCheckRealToolRepairReuseStaleTimeoutUntrustedDuplicate(t *testing.T) {
 		t.Fatalf("timeout test took too long: %v", time.Since(start))
 	}
 	// restore normal config
-	h.writeConfig([]string{"tools/refund-check", "--json"}, 10)
+	h.writeConfig([]string{refundCheckRel(), "--json"}, 10)
 	// 8. Missing trusted policy must never pass even when no changes would be applicable.
 	writeFile(t, h.srcPath, violatingSource, 0o644)
 	trustPath := filepath.Join(h.state, "trust.json")
@@ -636,7 +662,7 @@ func TestCheckRealToolRepairReuseStaleTimeoutUntrustedDuplicate(t *testing.T) {
 	}
 	writeFile(t, trustPath, string(trustOrig), 0o600)
 	// 9. Required attachments: tool writes artifact; missing artifact blocks.
-	attArgv := []string{"tools/refund-check", "--json", "--artifact"}
+	attArgv := []string{refundCheckRel(), "--json", "--artifact"}
 	h.writeConfig(attArgv, 10)
 	// add attachments requirement to trust check and config check via rewrite helper-free
 	var tm map[string]any
@@ -659,7 +685,7 @@ func TestCheckRealToolRepairReuseStaleTimeoutUntrustedDuplicate(t *testing.T) {
 	}
 	// Missing artifact execution negative
 	missFull := h.argv("--json")
-	h.writeConfig([]string{"tools/refund-check", "--json"}, 10)
+	h.writeConfig([]string{refundCheckRel(), "--json"}, 10)
 	h.writeTrust(core.DigestBytes([]byte("# paid-only\nOnly paid orders may be refunded. Rule version 1.\n")), missFull, "https://unused")
 	var tm2 map[string]any
 	trustRaw2, _ := os.ReadFile(trustPath)
@@ -790,19 +816,19 @@ func TestBaseRecheckStagedAndUnborn(t *testing.T) {
 		t.Fatal(err)
 	}
 	toolData, _ := os.ReadFile(h.toolBin)
-	writeFile(t, filepath.Join(root2, "tools", "refund-check"), string(toolData), 0o755)
+	writeFile(t, filepath.Join(root2, "tools", testExeName("refund-check")), string(toolData), 0o755)
 	writeFile(t, filepath.Join(root2, "rules", "refund.md"), "# paid-only\nOnly paid orders may be refunded. Rule version 1.\n", 0o644)
 	writeFile(t, filepath.Join(root2, "src", "Refund.java"), violatingSource, 0o644)
 	ruleDigest := core.DigestBytes([]byte("# paid-only\nOnly paid orders may be refunded. Rule version 1.\n"))
 	log2 := filepath.Join(base2, "count.log")
-	argv2 := []string{"tools/refund-check", "--json", "--log", log2}
+	argv2 := []string{refundCheckRel(), "--json", "--log", log2}
 	cfg2 := map[string]any{
 		"schema": 1, "project": "demo", "target": "refs/heads/main",
 		"modules": []any{map[string]any{"id": "root", "root": ".", "dependsOn": []string{}}},
 		"checks": []any{map[string]any{
 			"id": "refund", "module": "root", "analysis": "Java", "rule": "paid-only", "version": "1",
 			"source": "rules/refund.md", "required": true, "scope": []string{"src"}, "requires": []string{"Go 1.26"},
-			"argv": argv2, "inputs": []string{"tools/refund-check"}, "report": "json-v1",
+			"argv": argv2, "inputs": []string{refundCheckRel()}, "report": "json-v1",
 			"tests": false, "findingExits": []int{1}, "severity": "error", "timeoutSeconds": 10,
 		}},
 	}
@@ -904,7 +930,7 @@ func TestBaselineClassificationAndDrift(t *testing.T) {
 	}
 	h.writeTrust(ruleDigest, argv, "https://unused")
 	// Drift: tool sleeps while workspace file changes -> input_changed and no reusable receipt.
-	driftArgv := []string{"tools/refund-check", "--json", "--sleepms", "500"}
+	driftArgv := []string{refundCheckRel(), "--json", "--sleepms", "500"}
 	h.writeConfig(driftArgv, 10)
 	writeFile(t, h.srcPath, violatingSource, 0o644)
 	sealedBefore := h.sealedCount()
@@ -1019,7 +1045,7 @@ func TestBaselineBranchSwapAndMove(t *testing.T) {
 	writeFile(t, h.srcPath, violatingSource, 0o644)
 
 	// Pure move: old line 20 -> current line 3 in the same then branch.
-	thenExtra := []string{"tools/refund-check", "--json", "--branch", "then"}
+	thenExtra := []string{refundCheckRel(), "--json", "--branch", "then"}
 	h.writeConfig(thenExtra, 10)
 	h.writeTrust(ruleDigest, h.argv("--json", "--branch", "then"), baselinePath)
 	moved := h.check(app.CheckRequest{})
@@ -1031,7 +1057,7 @@ func TestBaselineBranchSwapAndMove(t *testing.T) {
 		t.Fatalf("pure move should refresh location: %+v", moved.Items[0].Issues)
 	}
 	// Branch swap: same signature/expression moves from then to else.
-	elseExtra := []string{"tools/refund-check", "--json", "--branch", "else"}
+	elseExtra := []string{refundCheckRel(), "--json", "--branch", "else"}
 	h.writeConfig(elseExtra, 10)
 	h.writeTrust(ruleDigest, h.argv("--json", "--branch", "else"), baselinePath)
 	swap := h.check(app.CheckRequest{})

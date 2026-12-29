@@ -2,12 +2,16 @@ package adapter
 
 import (
 	"encoding/json"
+	"fmt"
+	"path/filepath"
+	"strings"
 	"testing"
 )
 
 func TestParseTrustHistoryCommits(t *testing.T) {
+	root := filepath.ToSlash(t.TempDir())
 	base := func(hc string) []byte {
-		return []byte(`{"schema":1,"projects":{"demo":{"root":"/tmp/demo","checks":{}` + hc + `}}}`)
+		return []byte(`{"schema":1,"projects":{"demo":{"root":` + mustJSONString(root) + `,"checks":{}` + hc + `}}}`)
 	}
 	oid := "0123456789abcdef0123456789abcdef01234567"
 	tf, xe := ParseTrust(base(`,"historyCommits":["` + oid + `"]`))
@@ -53,11 +57,17 @@ func TestParseBaselineOptionalLocations(t *testing.T) {
 	}
 }
 
+func mustJSONString(s string) string {
+	b, _ := json.Marshal(s)
+	return string(b)
+}
+
 func TestParseTrustExecutionFiles(t *testing.T) {
 	hex := "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+	root := filepath.ToSlash(t.TempDir())
 	makeTrust := func(exec any) []byte {
 		m := map[string]any{"schema": 1, "projects": map[string]any{"p": map[string]any{
-			"root": "/tmp/p", "checks": map[string]any{"c": map[string]any{
+			"root": root, "checks": map[string]any{"c": map[string]any{
 				"argv": []string{"tools/x"}, "tool": "t@1", "adapter": "json@1", "executionFiles": exec,
 			}},
 		}}}
@@ -87,14 +97,15 @@ func TestParseTrustExecutionFiles(t *testing.T) {
 		invalidValues = append(invalidValues, map[string]string{k: hex})
 	}
 	// Normalized collision between relative and absolute forms of the same path under root.
-	invalidValues = append(invalidValues, map[string]string{"tools/x": hex, "/tmp/p/tools/x": hex})
+	invalidValues = append(invalidValues, map[string]string{"tools/x": hex, root + "/tools/x": hex})
 	for i, ev := range invalidValues {
 		if _, xe := ParseTrust(makeTrust(ev)); xe == nil {
 			t.Fatalf("invalid executionFiles case %d accepted: %#v", i, ev)
 		}
 	}
 	// Duplicate raw JSON key rejected by strict decoder.
-	rawDup := []byte(`{"schema":1,"projects":{"p":{"root":"/tmp/p","checks":{"c":{"argv":["x"],"tool":"t","adapter":"json@1","executionFiles":{"tools/x":"` + hex + `","tools/x":"` + hex + `"}}}}}}`)
+	escapedRoot := strings.ReplaceAll(root, `\`, `\\`)
+	rawDup := []byte(fmt.Sprintf(`{"schema":1,"projects":{"p":{"root":"%s","checks":{"c":{"argv":["x"],"tool":"t","adapter":"json@1","executionFiles":{"tools/x":"%s","tools/x":"%s"}}}}}}`, escapedRoot, hex, hex))
 	if _, xe := ParseTrust(rawDup); xe == nil || xe.Code != "duplicate_key" {
 		t.Fatalf("duplicate executionFiles JSON key should be duplicate_key: %+v", xe)
 	}

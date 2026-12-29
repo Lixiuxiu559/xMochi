@@ -11,7 +11,6 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
-	"runtime"
 	"strings"
 	"sync"
 	"testing"
@@ -93,7 +92,7 @@ func assertTargetUnchanged(t *testing.T, path string, want []byte, mode os.FileM
 	if err != nil {
 		t.Fatal(err)
 	}
-	if fi.Mode().Perm() != mode {
+	if !fileModeEquals(fi, mode) {
 		t.Fatalf("target mode changed: got %o want %o", fi.Mode().Perm(), mode)
 	}
 	entries, err := os.ReadDir(filepath.Dir(path))
@@ -116,8 +115,8 @@ func TestAssetNamesAndSupportedRuntime(t *testing.T) {
 		{"darwin", "amd64", "xmochi_darwin_amd64.tar.gz", true, true},
 		{"linux", "arm64", "xmochi_linux_arm64.tar.gz", true, true},
 		{"linux", "amd64", "xmochi_linux_amd64.tar.gz", true, true},
-		{"windows", "amd64", "xmochi_windows_amd64.zip", true, false},
-		{"windows", "arm64", "xmochi_windows_arm64.zip", true, false},
+		{"windows", "amd64", "xmochi_windows_amd64.zip", true, true},
+		{"windows", "arm64", "xmochi_windows_arm64.zip", true, true},
 		{"freebsd", "amd64", "", false, false},
 		{"darwin", "386", "", false, false},
 	}
@@ -305,8 +304,8 @@ func TestRunUpdateReplacesCurrentExecutableOnly(t *testing.T) {
 		t.Fatalf("target not updated: %q %v", got, err)
 	}
 	fi, err := os.Lstat(target)
-	if err != nil || fi.Mode().Perm() != 0o700 {
-		t.Fatalf("target permissions not preserved: %v %v", fi.Mode().Perm(), err)
+	if err != nil || !fileModeEquals(fi, 0o700) {
+		t.Fatalf("target permissions not preserved: %v %v", fi, err)
 	}
 	entries, _ := os.ReadDir(filepath.Dir(target))
 	if len(entries) != 1 || entries[0].Name() != "xmochi" {
@@ -495,9 +494,9 @@ func TestRunUpdateFailuresPreserveExistingInstallation(t *testing.T) {
 			wantCode: "invalid_asset",
 		},
 		{
-			name:     "unsupported-platform-windows",
+			name:     "unsupported-platform-freebsd",
 			cfg:      serverCfg{metaStatus: 200, metaBody: `{"tag_name":"v1.2.0"}`},
-			opts:     Options{GOOS: "windows", GOARCH: "amd64"},
+			opts:     Options{GOOS: "freebsd", GOARCH: "amd64"},
 			wantCode: "unsupported_platform",
 		},
 		{
@@ -578,9 +577,6 @@ func TestRunUpdateFailuresPreserveExistingInstallation(t *testing.T) {
 }
 
 func TestRunUpdateRejectsUnsupportedHostRuntime(t *testing.T) {
-	if runtime.GOOS == "windows" {
-		t.Skip("test assumes Unix rename semantics")
-	}
 	out := RunUpdate(Options{CurrentVersion: "v1.1.0", GOOS: "freebsd", GOARCH: "amd64"})
 	if out.Result != "failed" || out.Reason != "unsupported_platform" {
 		t.Fatalf("outcome wrong: %+v", out)
@@ -588,9 +584,6 @@ func TestRunUpdateRejectsUnsupportedHostRuntime(t *testing.T) {
 }
 
 func TestReplaceExecutableWindowsBranchSemantics(t *testing.T) {
-	if runtime.GOOS == "windows" {
-		t.Skip("simulated Windows branch is exercised on Unix only")
-	}
 	base := evalTemp(t)
 	old := []byte("old")
 	target := writeTarget(t, base, "xmochi.exe", old, 0o755)

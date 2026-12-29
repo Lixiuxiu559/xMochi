@@ -1,0 +1,107 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v[0-9]+.[0-9]+.[0-9]+'
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    name: Build and verify release assets
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - name: Check out source
+        uses: actions/checkout@v4.2.2
+      - name: Set up Go
+        uses: actions/setup-go@v5.5.0
+        with:
+          go-version-file: go.mod
+          cache: false
+      - name: Validate formal version tag
+        run: go run ./scripts/release check-tag "$GITHUB_REF_NAME"
+      - name: Build six release assets
+        run: go run ./scripts/release build --tag "$GITHUB_REF_NAME" --out dist
+      - name: Verify release assets
+        run: go run ./scripts/release verify --tag "$GITHUB_REF_NAME" --dir dist
+
+  publish:
+    name: Publish verified release
+    needs: verify
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Check out source
+        uses: actions/checkout@v4.2.2
+      - name: Set up Go
+        uses: actions/setup-go@v5.5.0
+        with:
+          go-version-file: go.mod
+          cache: false
+      - name: Validate formal version tag
+        run: go run ./scripts/release check-tag "$GITHUB_REF_NAME"
+      - name: Rebuild and verify release assets
+        run: |
+          go run ./scripts/release build --tag "$GITHUB_REF_NAME" --out dist
+          go run ./scripts/release verify --tag "$GITHUB_REF_NAME" --dir dist
+      - name: Publish verified release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}
+          REPO: ${{ github.repository }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          if gh release view "$TAG" --repo "$REPO" >/dev/null 2>&1; then
+            echo "A release for $TAG already exists; refusing to modify it." >&2
+            exit 1
+          fi
+          published=0
+          created=0
+          cleanup() {
+            code=$?
+            if [ "$created" -eq 1 ] && [ "$published" -ne 1 ]; then
+              gh release delete "$TAG" --repo "$REPO" --yes >/dev/null 2>&1 || true
+            fi
+            exit "$code"
+          }
+          trap cleanup EXIT
+          gh release create "$TAG" --repo "$REPO" --draft --verify-tag --title "$TAG" --notes "xMochi $TAG
+
+          Prebuilt binaries for macOS, Linux, and Windows (amd64/arm64). Verify downloads with checksums.txt."
+          created=1
+          gh release upload "$TAG" --repo "$REPO" \
+            dist/xmochi_darwin_amd64.tar.gz \
+            dist/xmochi_darwin_arm64.tar.gz \
+            dist/xmochi_linux_amd64.tar.gz \
+            dist/xmochi_linux_arm64.tar.gz \
+            dist/xmochi_windows_amd64.zip \
+            dist/xmochi_windows_arm64.zip \
+            dist/checksums.txt
+          gh release view "$TAG" --repo "$REPO" --json isDraft,assets > release-view.json
+          python3 - <<'PY'
+          import json
+          import sys
+          expected = {
+              "xmochi_darwin_amd64.tar.gz",
+              "xmochi_darwin_arm64.tar.gz",
+              "xmochi_linux_amd64.tar.gz",
+              "xmochi_linux_arm64.tar.gz",
+              "xmochi_windows_amd64.zip",
+              "xmochi_windows_arm64.zip",
+              "checksums.txt",
+          }
+          with open("release-view.json", encoding="utf-8") as f:
+              view = json.load(f)
+          names = [asset["name"] for asset in view.get("assets", [])]
+          if not view.get("isDraft") or len(names) != len(expected) or set(names) != expected:
+              print("draft release assets are incomplete or unexpected:", sorted(names), file=sys.stderr)
+              sys.exit(1)
+          PY
+          gh release edit "$TAG" --repo "$REPO" --draft=false
+          published=1

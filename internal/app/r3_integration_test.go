@@ -44,7 +44,7 @@ func rewriteRegAtomic(t *testing.T, h *harness, mutate func(map[string]any)) {
 
 func setCheckArgv(t *testing.T, h *harness, extra []string) {
 	t.Helper()
-	argv := append([]string{"tools/refund-check"}, extra...)
+	argv := append([]string{refundCheckRel()}, extra...)
 	rewriteHarnessConfig(t, h, func(m map[string]any) {
 		m["checks"].([]any)[0].(map[string]any)["argv"] = argv
 	})
@@ -124,7 +124,7 @@ func TestR3InitialExecutionTrustRevocationBlocksAndDoesNotSeal(t *testing.T) {
 	barrier := t.TempDir()
 	setCheckArgv(t, h, []string{"--json", "--log", h.logPath, "--barrier", barrier})
 	// Overwrite argv explicitly with barrier-skip=0 (first invocation waits).
-	argv := []string{"tools/refund-check", "--json", "--log", h.logPath, "--barrier", barrier, "--barrier-skip", "0"}
+	argv := []string{refundCheckRel(), "--json", "--log", h.logPath, "--barrier", barrier, "--barrier-skip", "0"}
 	rewriteHarnessConfig(t, h, func(m map[string]any) {
 		m["checks"].([]any)[0].(map[string]any)["argv"] = argv
 	})
@@ -160,7 +160,7 @@ func TestR3AuthUnchangedControlPassesAndSeals(t *testing.T) {
 	h := newHarness(t)
 	writeFile(t, h.srcPath, fixedSource, 0o644)
 	barrier := t.TempDir()
-	argv := []string{"tools/refund-check", "--json", "--log", h.logPath, "--barrier", barrier, "--barrier-skip", "0"}
+	argv := []string{refundCheckRel(), "--json", "--log", h.logPath, "--barrier", barrier, "--barrier-skip", "0"}
 	rewriteHarnessConfig(t, h, func(m map[string]any) { m["checks"].([]any)[0].(map[string]any)["argv"] = argv })
 	rewriteHarnessTrust(t, h, func(m map[string]any) {
 		m["projects"].(map[string]any)["demo"].(map[string]any)["checks"].(map[string]any)["refund"].(map[string]any)["argv"] = argv
@@ -197,8 +197,8 @@ func newBarrierTwoCheck(t *testing.T) *barrierTwoCheck {
 		gateLog:     filepath.Join(t.TempDir(), "gate.log"),
 	}
 	writeFile(t, b.gateControl, "duplicate\n", 0o600)
-	refundArgv := []string{"tools/refund-check", "--json", "--log", h.logPath, "--barrier", b.refundBarrier, "--barrier-skip", "1"}
-	gateArgv := []string{"tools/refund-check", "--json", "--log", b.gateLog, "--control", b.gateControl, "--barrier", b.gateBarrier, "--barrier-skip", "1"}
+	refundArgv := []string{refundCheckRel(), "--json", "--log", h.logPath, "--barrier", b.refundBarrier, "--barrier-skip", "1"}
+	gateArgv := []string{refundCheckRel(), "--json", "--log", b.gateLog, "--control", b.gateControl, "--barrier", b.gateBarrier, "--barrier-skip", "1"}
 	rewriteHarnessConfig(t, h, func(m map[string]any) {
 		checks := m["checks"].([]any)
 		base := checks[0].(map[string]any)
@@ -374,7 +374,7 @@ func TestR3DynamicRequiredTighteningUpdatesItem(t *testing.T) {
 	h := newHarness(t)
 	writeFile(t, h.srcPath, fixedSource, 0o644)
 	barrier := t.TempDir()
-	argv := []string{"tools/refund-check", "--json", "--log", h.logPath, "--barrier", barrier, "--barrier-skip", "0"}
+	argv := []string{refundCheckRel(), "--json", "--log", h.logPath, "--barrier", barrier, "--barrier-skip", "0"}
 	rewriteHarnessConfig(t, h, func(m map[string]any) {
 		chk := m["checks"].([]any)[0].(map[string]any)
 		chk["required"] = false
@@ -412,7 +412,7 @@ func TestR3StagedMidRunIndexChangeBlocksWithoutReceipt(t *testing.T) {
 	h := newHarness(t)
 	writeFile(t, h.srcPath, fixedSource, 0o644)
 	barrier := t.TempDir()
-	argv := []string{"tools/refund-check", "--json", "--log", h.logPath, "--barrier", barrier, "--barrier-skip", "0"}
+	argv := []string{refundCheckRel(), "--json", "--log", h.logPath, "--barrier", barrier, "--barrier-skip", "0"}
 	rewriteHarnessConfig(t, h, func(m map[string]any) {
 		chk := m["checks"].([]any)[0].(map[string]any)
 		chk["tests"] = false

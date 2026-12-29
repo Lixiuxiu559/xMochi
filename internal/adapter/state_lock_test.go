@@ -1,0 +1,105 @@
+package adapter
+
+import (
+	"os"
+	"path/filepath"
+	"testing"
+	"time"
+)
+
+func TestAcquireLockContentionAndRelease(t *testing.T) {
+	base := canonicalTempBase(t)
+	env := &Env{Cwd: base, StateDir: filepath.Join(base, "state"), CacheDir: filepath.Join(base, "cache"), Clock: time.Now}
+	unlock, err := env.AcquireLock("proj")
+	if err != nil {
+		t.Fatalf("first AcquireLock: %v", err)
+	}
+	env2 := &Env{Cwd: base, StateDir: filepath.Join(base, "state"), CacheDir: filepath.Join(base, "cache"), Clock: time.Now}
+	if unlock2, err := env2.AcquireLock("proj"); err == nil {
+		unlock2()
+		t.Fatal("second AcquireLock must fail while first is held")
+	} else if errCodeOf(err) != "lock_busy" {
+		t.Fatalf("second AcquireLock error = %v, want lock_busy", err)
+	}
+	unlock()
+	unlock3, err := env2.AcquireLock("proj")
+	if err != nil {
+		t.Fatalf("AcquireLock after release: %v", err)
+	}
+	unlock3()
+}
+
+func TestAcquireLockRejectsLinkedLockPath(t *testing.T) {
+	base := canonicalTempBase(t)
+	env := &Env{Cwd: base, StateDir: filepath.Join(base, "state"), CacheDir: filepath.Join(base, "cache"), Clock: time.Now}
+	if err := env.EnsureStateDir(); err != nil {
+		t.Fatal(err)
+	}
+	locks := filepath.Join(env.StateDir, "locks")
+	if err := os.MkdirAll(locks, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	victim := filepath.Join(base, "victim")
+	if err := os.MkdirAll(victim, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	makeDirLink(t, victim, filepath.Join(locks, "linked.lock"))
+	if unlock, err := env.AcquireLock("linked"); err == nil {
+		unlock()
+		t.Fatal("AcquireLock must reject reparse/symlink lock path")
+	} else if errCodeOf(err) != "unsafe_link" {
+		t.Fatalf("linked lock path error = %v, want unsafe_link", err)
+	}
+	if entries, _ := os.ReadDir(victim); len(entries) != 0 {
+		t.Fatalf("lock through link mutated target: %v", entries)
+	}
+}
+
+func TestWriteFileAtomicRejectsLinkedParentAndPreservesOld(t *testing.T) {
+	base := canonicalTempBase(t)
+	root := filepath.Join(base, "repo")
+	if err := os.MkdirAll(root, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	old := []byte("old-state\n")
+	if _, err := WriteFileAtomic(root, "state.json", old, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	outside := filepath.Join(base, "outside")
+	if err := os.MkdirAll(outside, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	makeDirLink(t, outside, filepath.Join(root, "linkdir"))
+	if _, err := WriteFileAtomic(root, "linkdir/escape.json", []byte("new"), 0o600); err == nil || errCodeOf(err) != "unsafe_link" {
+		t.Fatalf("WriteFileAtomic through linked dir should reject with unsafe_link: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(outside, "escape.json")); !os.IsNotExist(err) {
+		t.Fatal("WriteFileAtomic wrote through linked directory")
+	}
+	got, err := os.ReadFile(filepath.Join(root, "state.json"))
+	if err != nil || string(got) != string(old) {
+		t.Fatalf("existing state changed: %q %v", got, err)
+	}
+	entries, _ := os.ReadDir(root)
+	for _, ent := range entries {
+		if len(ent.Name()) > 0 && ent.Name()[0] == '.' {
+			t.Fatalf("temp file left behind: %s", ent.Name())
+		}
+	}
+	// Replacing an existing file with a directory target must fail and preserve it.
+	if _, err := WriteFileAtomic(root, "targetdir", []byte("x"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Remove(filepath.Join(root, "targetdir")); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Mkdir(filepath.Join(root, "targetdir"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := WriteFileAtomic(root, "targetdir", []byte("x"), 0o600); err == nil {
+		t.Fatal("WriteFileAtomic should reject directory target")
+	}
+	if fi, err := os.Lstat(filepath.Join(root, "targetdir")); err != nil || !fi.IsDir() {
+		t.Fatalf("directory target was altered: %v %v", fi, err)
+	}
+}

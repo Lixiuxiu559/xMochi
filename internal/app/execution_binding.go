@@ -38,10 +38,13 @@ func isLowerHex64(s string) bool {
 }
 
 func canonicalExecutionPath(rootSlash, key string) string {
-	if strings.HasPrefix(key, "/") {
-		return path.Clean(key)
+	var out string
+	if core.IsAbsoluteExecutionPath(key) {
+		out = path.Clean(key)
+	} else {
+		out = path.Join(rootSlash, key)
 	}
-	return path.Join(rootSlash, key)
+	return core.NormalizeExecutionPathKey(out)
 }
 
 func projectRelUnderRoot(root, abs string) (string, bool) {
@@ -89,7 +92,7 @@ func (a *App) resolveExecutionBinding(root string, tp *core.TrustProject, chk co
 			return nil, executionBindingIssue("", "executionFiles")
 		}
 		manifestCanon[canon] = k
-		if strings.HasPrefix(k, "/") {
+		if core.IsAbsoluteExecutionPath(k) {
 			data, err := a.b.ReadExecutionFileAbs(k)
 			if err != nil {
 				return nil, executionBindingIssue("", "executionFiles")
@@ -160,8 +163,8 @@ func requireCoveredExecutionOperand(raw, rootSlash string, manifestCanon map[str
 		return executionBindingIssue("", "executionFiles")
 	}
 	if filepath.IsAbs(raw) {
-		pc := path.Clean(filepath.ToSlash(raw))
-		if !strings.HasPrefix(pc, "/") {
+		pc := core.NormalizeExecutionPathKey(path.Clean(filepath.ToSlash(raw)))
+		if !core.IsAbsoluteExecutionPath(pc) {
 			return executionBindingIssue("", "executionFiles")
 		}
 		if _, ok := manifestCanon[pc]; !ok {
@@ -177,7 +180,7 @@ func requireCoveredExecutionOperand(raw, rootSlash string, manifestCanon map[str
 	if clean == "." || clean == ".." || strings.HasPrefix(clean, "../") || strings.HasPrefix(clean, "/") {
 		return executionBindingIssue("", "executionFiles")
 	}
-	if _, ok := manifestCanon[path.Join(rootSlash, clean)]; !ok {
+	if _, ok := manifestCanon[core.NormalizeExecutionPathKey(path.Join(rootSlash, clean))]; !ok {
 		return executionBindingIssue(clean, "executionFiles")
 	}
 	return nil
@@ -195,7 +198,7 @@ func isExplicitExecutionOperand(val string, curSnap, histSnap *core.Snapshot, ma
 			return true
 		}
 	}
-	if _, ok := manifestCanon[path.Join(rootSlash, val)]; ok {
+	if _, ok := manifestCanon[core.NormalizeExecutionPathKey(path.Join(rootSlash, val))]; ok {
 		return true
 	}
 	for _, snap := range []*core.Snapshot{curSnap, histSnap} {
@@ -229,7 +232,7 @@ func validateProposalArgvBinding(rc resolvedCheck, root string, curSnap, histSna
 		if err != nil {
 			return executionBindingIssue("", "executionFiles")
 		}
-		pc := path.Clean(filepath.ToSlash(lp))
+		pc := core.NormalizeExecutionPathKey(path.Clean(filepath.ToSlash(lp)))
 		if _, ok := manifestCanon[pc]; !ok {
 			return executionBindingIssue("", "executionFiles")
 		}

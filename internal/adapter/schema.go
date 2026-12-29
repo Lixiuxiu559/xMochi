@@ -722,9 +722,10 @@ func ParseTrust(raw []byte) (*core.TrustFile, *XError) {
 						return nil, xerr("invalid_value", "executionFiles value must be 64 lowercase hex sha256")
 					}
 					ck := k
-					if !strings.HasPrefix(k, "/") {
+					if !core.IsAbsoluteExecutionPath(k) {
 						ck = path.Join(rootClean, k)
 					}
+					ck = core.NormalizeExecutionPathKey(ck)
 					if prev, dup := canon[ck]; dup && prev != k {
 						return nil, xerr("invalid_value", "executionFiles normalized path collision")
 					}

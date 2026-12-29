@@ -5,6 +5,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
@@ -15,15 +16,26 @@ import (
 
 func python3Path(t *testing.T) string {
 	t.Helper()
-	p, err := exec.LookPath("python3")
-	if err != nil {
-		t.Skip("python3 is required for external interpreter fixtures")
+	names := []string{"python3"}
+	if runtime.GOOS == "windows" {
+		names = []string{"python3", "python"}
 	}
-	abs, err := filepath.Abs(p)
-	if err != nil {
-		t.Fatal(err)
+	for _, name := range names {
+		p, err := exec.LookPath(name)
+		if err != nil {
+			continue
+		}
+		if err := exec.Command(p, "-c", "pass").Run(); err != nil {
+			continue
+		}
+		abs, err := filepath.Abs(p)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return abs
 	}
-	return abs
+	t.Skip("python3 is required for external interpreter fixtures")
+	return ""
 }
 
 func fileDigest(t *testing.T, path string) string {
@@ -350,9 +362,9 @@ func TestProposalExecutionFilesInFlightDriftRejected(t *testing.T) {
 	rewriteProposalTrust(t, pf, func(project map[string]any) {
 		checks := project["checks"].(map[string]any)
 		refund := checks["refund"].(map[string]any)
-		refund["executionFiles"] = map[string]string{
+		refund["executionFiles"] = normalizeExecManifest(map[string]string{
 			pf.tool: core.DigestBytes(toolBytes), dep: fileDigest(t, dep), extra: fileDigest(t, extra),
-		}
+		})
 	})
 	releaseBarrierStart(barrierDir, started)
 	select {

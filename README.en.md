@@ -6,55 +6,286 @@ English | [简体中文](README.md)
 
 ## Installation
 
-> **Online installation is unavailable until the first GitHub Release is published.** The installer scripts are included with the source, but until the first formal Release (non-draft, non-prerelease) with prebuilt assets and `checksums.txt` is published, the scripts clearly report that no Release/asset is available and exit non-zero. They never fall back to untrusted downloads and never modify an existing installation on failure.
+> **Online installation is unavailable until the first GitHub Release is published.** The installer scripts ship with the source, but until the first formal Release (not draft, not prerelease) with prebuilt assets and `checksums.txt` exists, they report that no Release/asset is available and exit non-zero; they never fall back to untrusted downloads and never modify an existing installation. Once the first formal tag is released, the `releases/latest/download` path becomes available automatically.
 
 ### User installation (Go not required)
 
-The only user installation method is the one-click script from the repository root. It downloads the prebuilt artifact matching the current platform/architecture and `checksums.txt` from the **latest formal Release** of `Lixiuxiu559/xMochi` on GitHub Releases, verifies SHA-256, and installs into a user directory without administrator/root privileges:
+The only supported user installation entry point is the one-click script at the repository root. It downloads the prebuilt asset and `checksums.txt` matching the current platform/architecture from the **latest formal GitHub Release** of `Lixiuxiu559/xMochi`, verifies SHA-256, and installs into a user-writable directory (no administrator/root privileges required):
 
-- macOS / Linux: `./install.sh` (requires `sh`, `curl` or `wget`, `tar`, `sha256sum` or `shasum`, and `mktemp`)
-- Windows: `.\install.ps1` (PowerShell 5.1+)
+- macOS / Linux: `./install.sh` (requires `sh`, `curl` or `wget`, `tar`, `sha256sum` or `shasum`, `mktemp`, and `awk`; on Windows use the PowerShell script)
+- Windows: `.\install.ps1` (PowerShell 5.1+, no extra tools required)
 
 By default it downloads `<asset>` and `checksums.txt` from `https://github.com/Lixiuxiu559/xMochi/releases/latest/download`. Default install locations:
 
 - macOS / Linux: `$HOME/.local/bin/xmochi` (override with `XMOCHI_INSTALL_DIR`)
 - Windows: `%LOCALAPPDATA%\Programs\xmochi\bin\xmochi.exe` (override with `XMOCHI_INSTALL_DIR`)
 
-Installer behavior: downloads and verification happen in a temporary staging directory inside the user directory. The target directory is created only after verification, then the new executable is staged in the same target directory and atomically replaces the old one (on Windows the old file is renamed aside and restored on failure). Any download or verification failure leaves the existing installation untouched and exits non-zero. Reinstalling/upgrading is supported. After installation, if the target directory is not in the current `PATH`, the script prints a clear PATH hint; it never edits shell profiles, the system `PATH`, or the Windows registry, and never elevates privileges. The scripts accept no extra arguments.
+Installer behavior: downloads and verification happen in a temporary staging directory inside the user directory. `install.sh` first checks that the archive contains only the single root file `xmochi` and extracts only that member; `install.ps1` directly inspects the zip for the single root entry `xmochi.exe` and extracts only that entry. Both strictly reject duplicate or malformed `checksums.txt` entries. Only after verification does the script create the target directory, stage a temp file in the same directory, and atomically replace the target (on Windows the old file is renamed aside first and restored on failure; if the old file cannot be removed because a running `xmochi.exe` is still using it, the backup is kept and a clear `warning` is printed so you can delete it after exiting `xmochi`). Any download, checksum, archive, or replacement failure leaves the existing installation untouched and exits non-zero. Reinstalling/upgrading is supported. On success the script prints the install path and `sha256`, and when the install directory is not in the current `PATH` prints copy-pasteable instructions: for macOS/Linux a session-level `export PATH=...` plus how to add it permanently to a shell profile; for Windows a session-level `$env:PATH=...` plus how to add the directory to the persistent user PATH. The scripts never edit shell profiles, system `PATH`, or the Windows registry, and never elevate privileges. After following the hint, reopen the terminal (or run the session-level command) and verify with `xmochi version`. The scripts accept no extra arguments.
 
-For isolated local testing or a self-hosted mirror, `XMOCHI_RELEASE_BASE_URL` overrides the download base URL (the default remains the public Releases URL above). This environment variable only changes the base URL; asset naming, SHA-256 verification, and installation behavior stay the same.
+For isolated local tests or a self-hosted mirror, `XMOCHI_RELEASE_BASE_URL` overrides only the download base URL (default remains the public Releases URL); the script still enforces the same asset naming, SHA-256 verification, and installation flow.
 
 ### Supported platforms, architectures, and asset naming
 
-The build targets actually supported by the current source are macOS/Linux `amd64` and `arm64` (Linux is cross-build verified only, not runtime tested in this environment; Windows is currently not a buildable target). Unified asset naming:
+The current source supports six formal build targets (`tar.gz` for macOS/Linux, `zip` for Windows). Unified names and verification status:
 
-| Platform (`<os>`) | Architecture (`<arch>`) | Asset file | Status |
+| Platform (`<os>`) | Architecture (`<arch>`) | Asset | Status |
 | --- | --- | --- | --- |
-| macOS (`darwin`) | `arm64` | `xmochi_darwin_arm64.tar.gz` | Built and verified locally on macOS arm64 |
-| macOS (`darwin`) | `amd64` | `xmochi_darwin_amd64.tar.gz` | Cross-build verified; not runtime tested on Intel Mac |
-| Linux (`linux`) | `arm64` | `xmochi_linux_arm64.tar.gz` | Cross-build verified; not runtime tested on Linux |
-| Linux (`linux`) | `amd64` | `xmochi_linux_amd64.tar.gz` | Cross-build verified; not runtime tested on Linux |
-| Windows (`windows`) | — | Reserved naming `xmochi_windows_<arch>.zip` | **Not currently supported**: the source uses POSIX process/filesystem APIs and does not build on Windows, so the first Release will not include Windows assets. `install.ps1` provides the Windows installation flow with the same naming/verification rules, but with no Windows asset available it exits with a clear error and leaves existing installations unchanged; it has not been runtime tested on Windows |
+| macOS (`darwin`) | `arm64` | `xmochi_darwin_arm64.tar.gz` | Built, Go-tested, and CLI/installer/self-update verified natively on macOS arm64 |
+| macOS (`darwin`) | `amd64` | `xmochi_darwin_amd64.tar.gz` | Six-target cross-build verified, not run natively on an Intel Mac |
+| Linux (`linux`) | `amd64` | `xmochi_linux_amd64.tar.gz` | Cross-build verified, and CLI, `install.sh`, and self-update verified natively on Ubuntu 22.04 x86_64 |
+| Linux (`linux`) | `arm64` | `xmochi_linux_arm64.tar.gz` | Six-target cross-build verified, not run natively on Linux arm64 |
+| Windows (`windows`) | `amd64` | `xmochi_windows_amd64.zip` | Built, Go-tested (native process tree, file lock, path/reparse, self-update, and cache tests), and CLI/installer/self-update verified natively on Windows x64 |
+| Windows (`windows`) | `arm64` | `xmochi_windows_arm64.zip` | Six-target cross-build verified, not run natively on Windows arm64 |
 
-Archives contain a single executable named `xmochi` at the archive root (reserved as `xmochi.exe` for Windows). Each line of `checksums.txt` has this format:
+Archives contain a single executable at the archive root (`xmochi` with its executable bit on Unix, `xmochi.exe` on Windows). `checksums.txt` contains exactly the six asset entries in filename order, one per line:
 
 ```text
-<64-hex SHA-256>  <asset filename>
+<64-char lowercase hex SHA-256>  <asset filename>
 ```
 
-(SHA-256 accepts upper/lowercase hex; an optional `*` before the filename is accepted; each file must appear exactly once.) On an unsupported OS/architecture, missing formal Release, missing platform asset, or missing/mismatched checksum, both installers report a clear error, exit non-zero, and leave any existing installation unchanged.
+(Parsing accepts uppercase/lowercase hex for SHA-256 and an optional leading `*` before the filename, but rejects duplicate filenames and invalid filenames containing path separators.) Both installers clearly report unsupported OS/architecture, missing Release, missing matching asset, missing checksum entry, or checksum mismatch with a non-zero exit code while leaving any existing installation unchanged.
+
+### Quick Start: initialization and a first real check
+
+Run these steps from a terminal where `xmochi` is installed and found in `PATH` (if the installer reported that its directory is not in `PATH`, run the `export PATH=...` or `$env:PATH=...` command it printed first and confirm `xmochi version` works). The example creates a `xmochi-demo` project in the user home directory with a real project configuration, a protected trust policy and producer registration, and a small check tool; the tool scans files under `src` and reports lines containing `refund(order)` in a `json-v1` report. The example writes `trust.json` and `registry/demo/local-demo.json` in the user state directory: if you already have other xMochi projects, back up `trust.json` or merge the `demo` entries manually instead of overwriting existing projects, and make sure `~/xmochi-demo` does not already exist.
+
+macOS / Linux (POSIX sh):
+
+```sh
+DEMO="$HOME/xmochi-demo"
+mkdir "$DEMO"
+mkdir -p "$DEMO/src" "$DEMO/rules" "$DEMO/tools" "$DEMO/.xmochi"
+cd "$DEMO"
+cat > go.mod <<'EOF'
+module example.com/xmochi-demo
+
+go 1.26
+EOF
+cat > src/order.txt <<'EOF'
+order 1001: paid=true
+action: apply discount
+EOF
+cat > rules/rule.txt <<'EOF'
+# refund-guard
+Lines containing refund(order) must be guarded by a paid-order check.
+EOF
+cat > tools/check.sh <<'SCRIPT'
+#!/bin/sh
+set -eu
+find src -type f -print | LC_ALL=C sort | awk '
+function esc(s) { gsub(/\\/, "\\\\", s); gsub(/"/, "\\\"", s); return s }
+{
+  path = $0
+  covered = covered (covered == "" ? "" : ",") "\"" esc(path) "\""
+  n = 0
+  while ((getline line < path) > 0) {
+    n++
+    pos = index(line, "refund(order)")
+    if (pos > 0) {
+      count++
+      if (findings != "") findings = findings ","
+      findings = findings "{\"path\":\"" esc(path) "\",\"line\":" n ",\"column\":" pos ",\"severity\":\"error\",\"object\":\"Order.refund()\",\"anchor\":\"refund(order)\",\"context\":\"unconditional\",\"syntaxEvidence\":true,\"basis\":\"refund(order) without a paid guard\",\"fix\":\"guard the refund with a paid-order check or remove the call\"}"
+    }
+  }
+  close(path)
+}
+END {
+  printf "{\"schema\":1,\"complete\":true,\"analysis\":\"Text\",\"rule\":\"refund-guard\",\"version\":\"1\",\"tool\":\"demo-check@1\",\"environment\":[],\"covered\":[%s],\"total\":%d,\"findings\":[%s],\"metrics\":[]}\n", covered, count, findings
+  exit (count > 0 ? 1 : 0)
+}'
+SCRIPT
+chmod 755 tools/check.sh
+cat > .xmochi/project.json <<'JSON'
+{
+  "schema": 1,
+  "project": "demo",
+  "target": null,
+  "modules": [{"id": "root", "root": ".", "dependsOn": []}],
+  "checks": [{
+    "id": "refund-guard",
+    "module": "root",
+    "analysis": "Text",
+    "rule": "refund-guard",
+    "version": "1",
+    "source": "rules/rule.txt",
+    "required": true,
+    "scope": ["src"],
+    "argv": ["sh", "tools/check.sh"],
+    "inputs": ["rules/rule.txt", "tools/check.sh"],
+    "report": "json-v1",
+    "tests": false,
+    "findingExits": [1],
+    "severity": "error",
+    "timeoutSeconds": 30
+  }]
+}
+JSON
+xmochi version
+xmochi --json init --project demo > init.json
+DIGEST=$(sed -n 's/.*"planDigest":"\([^"]*\)".*/\1/p' init.json)
+printf 'planDigest: %s\n' "$DIGEST"
+xmochi --json init --apply "$DIGEST" --project demo
+ROOT=$(pwd -P)
+if command -v sha256sum >/dev/null 2>&1; then
+  RULE_DIGEST=$(sha256sum rules/rule.txt | awk '{print $1}')
+else
+  RULE_DIGEST=$(shasum -a 256 rules/rule.txt | awk '{print $1}')
+fi
+case "$(uname -s)" in
+  Darwin) STATE="$HOME/Library/Application Support/xmochi" ;;
+  *) STATE="${XDG_CONFIG_HOME:-$HOME/.config}/xmochi" ;;
+esac
+mkdir -p "$STATE/registry/demo"
+chmod 700 "$STATE" "$STATE/registry" "$STATE/registry/demo"
+cat > "$STATE/trust.json" <<JSON
+{
+  "schema": 1,
+  "projects": {
+    "demo": {
+      "root": "$ROOT",
+      "producer": "local-demo",
+      "profile": "demo-v1",
+      "identityVersion": "1",
+      "checks": {
+        "refund-guard": {
+          "argv": ["sh", "tools/check.sh"],
+          "tool": "demo-check@1",
+          "adapter": "json@1",
+          "ruleDigest": "$RULE_DIGEST"
+        }
+      }
+    }
+  }
+}
+JSON
+cat > "$STATE/registry/demo/local-demo.json" <<'JSON'
+{"schema":1,"project":"demo","producer":"local-demo","generation":1,"enabled":true,"checks":["refund-guard"],"profile":"demo-v1","maxAgeSeconds":3600,"revokedRuns":[]}
+JSON
+chmod 600 "$STATE/trust.json" "$STATE/registry/demo/local-demo.json"
+xmochi --json check --full
+printf 'check clean exit: %s\n' "$?"
+printf 'refund(order)\n' >> src/order.txt
+xmochi --json check --full
+printf 'check violation exit: %s\n' "$?"
+rm -f init.json
+```
+
+Expected results: `xmochi version` prints `xmochi <version>`; the `init` preview returns `status: "pass"` with a stable `planDigest`, and `--apply` exits 0 (`applied` is `false` when the configuration is already identical); the first `check --full` exits `0` with report status `pass` and check `state` `clean`; after appending `refund(order)`, the second `check --full` exits `1` with status `violation`, reason `new_error`, and an `issues` entry showing the location, basis, and fix. `check` exit codes: `0` pass, `1` blocking violations, `2` incomplete/usage or configuration error. Clean up the demo project with `rm -rf "$HOME/xmochi-demo"`; to remove demo state, delete only `$STATE/registry/demo` and the `demo` entry in `trust.json` (do not delete the whole state directory if other projects exist).
+
+Windows (PowerShell 5.1+):
+
+```powershell
+$Demo = Join-Path $env:USERPROFILE 'xmochi-demo'
+New-Item -ItemType Directory -Path $Demo -ErrorAction Stop | Out-Null
+New-Item -ItemType Directory -Path (Join-Path $Demo 'src'), (Join-Path $Demo 'rules'), (Join-Path $Demo 'tools'), (Join-Path $Demo '.xmochi') -Force | Out-Null
+Set-Location $Demo
+$Utf8 = New-Object System.Text.UTF8Encoding($false)
+[IO.File]::WriteAllText((Join-Path $Demo 'go.mod'), "module example.com/xmochi-demo`n`ngo 1.26`n", $Utf8)
+[IO.File]::WriteAllText((Join-Path $Demo 'src\order.txt'), "order 1001: paid=true`naction: apply discount`n", $Utf8)
+[IO.File]::WriteAllText((Join-Path $Demo 'rules\rule.txt'), "# refund-guard`nLines containing refund(order) must be guarded by a paid-order check.`n", $Utf8)
+[IO.File]::WriteAllText((Join-Path $Demo 'tools\check.ps1'), @'
+$ErrorActionPreference = 'Stop'
+$files = @(Get-ChildItem -LiteralPath 'src' -Recurse -File | Sort-Object FullName)
+$root = (Get-Location).Path
+$covered = @()
+$findings = @()
+foreach ($f in $files) {
+    $rel = $f.FullName.Substring($root.Length + 1).Replace('\', '/')
+    $covered += $rel
+    $lines = @(Get-Content -LiteralPath $f.FullName)
+    for ($i = 0; $i -lt $lines.Count; $i++) {
+        $line = [string]$lines[$i]
+        $idx = $line.IndexOf('refund(order)', [System.StringComparison]::Ordinal)
+        if ($idx -ge 0) {
+            $findings += [ordered]@{ path = $rel; line = $i + 1; column = $idx + 1; severity = 'error'; object = 'Order.refund()'; anchor = 'refund(order)'; context = 'unconditional'; syntaxEvidence = $true; basis = 'refund(order) without a paid guard'; fix = 'guard the refund with a paid-order check or remove the call' }
+        }
+    }
+}
+$report = [ordered]@{ schema = 1; complete = $true; analysis = 'Text'; rule = 'refund-guard'; version = '1'; tool = 'demo-check@1'; environment = @(); covered = @($covered); total = $findings.Count; findings = @($findings); metrics = @() }
+$json = $report | ConvertTo-Json -Depth 8 -Compress
+[Console]::Out.Write($json + [Environment]::NewLine)
+if ($findings.Count -gt 0) { exit 1 }
+exit 0
+'@, $Utf8)
+[IO.File]::WriteAllText((Join-Path $Demo '.xmochi\project.json'), @'
+{
+  "schema": 1,
+  "project": "demo",
+  "target": null,
+  "modules": [{"id": "root", "root": ".", "dependsOn": []}],
+  "checks": [{
+    "id": "refund-guard",
+    "module": "root",
+    "analysis": "Text",
+    "rule": "refund-guard",
+    "version": "1",
+    "source": "rules/rule.txt",
+    "required": true,
+    "scope": ["src"],
+    "argv": ["powershell.exe", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", "tools/check.ps1"],
+    "inputs": ["rules/rule.txt", "tools/check.ps1"],
+    "report": "json-v1",
+    "tests": false,
+    "findingExits": [1],
+    "severity": "error",
+    "timeoutSeconds": 30
+  }]
+}
+'@, $Utf8)
+xmochi version
+cmd /c "xmochi --json init --project demo > init.json"
+$Digest = (Get-Content -Raw -Encoding UTF8 -LiteralPath init.json | ConvertFrom-Json).planDigest
+Write-Output "planDigest: $Digest"
+xmochi --json init --apply $Digest --project demo
+$Root = (Get-Location).Path
+$RuleDigest = (Get-FileHash -Algorithm SHA256 -LiteralPath (Join-Path $Demo 'rules\rule.txt')).Hash.ToLowerInvariant()
+$State = Join-Path $env:APPDATA 'xmochi'
+$Registry = Join-Path $State 'registry\demo'
+New-Item -ItemType Directory -Path $Registry -Force | Out-Null
+$Trust = [ordered]@{
+  schema = 1
+  projects = [ordered]@{
+    demo = [ordered]@{
+      root = $Root
+      producer = 'local-demo'
+      profile = 'demo-v1'
+      identityVersion = '1'
+      checks = [ordered]@{
+        'refund-guard' = [ordered]@{
+          argv = @('powershell.exe', '-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', 'tools/check.ps1')
+          tool = 'demo-check@1'
+          adapter = 'json@1'
+          ruleDigest = $RuleDigest
+        }
+      }
+    }
+  }
+}
+[IO.File]::WriteAllText((Join-Path $State 'trust.json'), (($Trust | ConvertTo-Json -Depth 8) + "`n"), $Utf8)
+[IO.File]::WriteAllText((Join-Path $Registry 'local-demo.json'), @'
+{"schema":1,"project":"demo","producer":"local-demo","generation":1,"enabled":true,"checks":["refund-guard"],"profile":"demo-v1","maxAgeSeconds":3600,"revokedRuns":[]}
+'@ + "`n", $Utf8)
+xmochi --json check --full
+Write-Output "check clean exit: $LASTEXITCODE"
+Add-Content -LiteralPath (Join-Path $Demo 'src\order.txt') -Value 'refund(order)' -Encoding Ascii
+xmochi --json check --full
+Write-Output "check violation exit: $LASTEXITCODE"
+Remove-Item -LiteralPath (Join-Path $Demo 'init.json') -Force
+```
+
+Expected results are the same as on macOS/Linux: `xmochi version` prints the version; both `init` calls exit 0 and show `planDigest`; the first `check --full` exits `0` (`status: "pass"`), and after appending `refund(order)` the second exits `1` (`status: "violation"`, `reasons: ["new_error"]`). Clean up the demo project with `Remove-Item -Recurse -Force (Join-Path $env:USERPROFILE 'xmochi-demo')`; to remove demo state, delete only `$env:APPDATA\xmochi\registry\demo` and the `demo` entry in `$env:APPDATA\xmochi\trust.json` rather than the whole state directory.
 
 ### Building from source (developers)
 
-Requires Go 1.26 or newer (`go.mod` declares `go 1.26`; this candidate was verified with `go1.26.6 darwin/arm64`). The project uses only the Go standard library, has no third-party Go module dependencies, and therefore has no `go.sum`. Run from the repository root:
+Requires Go 1.26 or newer (`go.mod` declares `go 1.26`; this candidate was verified with `go1.26.6` natively on macOS arm64 and Windows x64). The project uses only the Go standard library and has no third-party Go module dependencies, so there is no `go.sum`. From the repository root:
 
 ```sh
-go build -o xmochi ./cmd/xmochi
+go build -o xmochi ./cmd/xmochi        # Windows PowerShell: go build -o xmochi.exe ./cmd/xmochi
 go vet ./...
 go test ./...
 ```
 
-The version can be injected with Go ldflags as a semantic version (the default development build version is `dev`):
+A semantic version can be injected with Go ldflags (default development builds report `dev`):
 
 ```sh
 go build -ldflags "-X github.com/Lixiuxiu559/xMochi/internal/core.Version=v1.2.3" -o xmochi ./cmd/xmochi
@@ -62,7 +293,17 @@ go build -ldflags "-X github.com/Lixiuxiu559/xMochi/internal/core.Version=v1.2.3
 # output: xmochi v1.2.3
 ```
 
-`dev` and other non-semantic versions are development/incomparable versions: `xmochi version` reports `dev` as-is, automatic update checks are disabled, and explicit `xmochi update` fails clearly with `incomparable_version` without replacing the current executable. Developer tests also require Git, the Go compiler (tests build synthetic fixture tools), a POSIX `/bin/sh`, and `python3` (external interpreter/process fixtures). All tests use temporary directories and synthetic Git repositories under `t.TempDir()` with local Git configuration; they do not access the external internet (update/script tests use only local loopback mock sources) and do not depend on the workspace repository or the user's global Git config. Tests have currently been run and verified only on macOS arm64.
+`dev` and other non-semantic versions are development/incomparable versions: `xmochi version` reports `dev` as-is, automatic update checks are disabled, and explicit `xmochi update` fails clearly with `incomparable_version` without replacing the current executable. Development tests require the Go compiler and Git (Git integration tests create synthetic repositories in temporary directories with isolated local Git configuration and never read the user's global Git config); some external interpreter fixtures require `python3` and are skipped on platforms without a real `python3` (Windows has a native PowerShell fixture covering the same execution manifest/script paths). All tests use temporary directories and synthetic Git repositories under `t.TempDir()`, do not access the external internet (update/installer tests use local loopback or `file://` mock sources), and do not depend on the workspace repository. `.github/workflows/ci.yml` runs `go build ./...`, `go vet ./...`, `go test ./... -count=1`, the `install.sh` syntax check, the `install.ps1` parse check, and the six-target cross-build/package verification on Linux, macOS, and Windows.
+
+Maintainers can verify formal release packaging locally (the same script used by `.github/workflows/release.yml`; only formal `vX.Y.Z` tags are accepted):
+
+```sh
+go run ./scripts/release check-tag v0.1.0
+go run ./scripts/release build --tag v0.1.0 --out dist
+go run ./scripts/release verify --tag v0.1.0 --dir dist
+```
+
+`build` creates the output directory only after all six targets build, package, checksum, and pass native-platform `version` injection verification; failures leave no partial output. `verify` independently checks names, archive layout, checksums, and embedded version. The tag-triggered release workflow builds and verifies first, then in a `contents: write` publish job creates a draft, uploads all assets and verifies the draft asset set, and only then publishes the formal Release; failures clean up the draft.
 
 ## Commands
 
@@ -80,26 +321,27 @@ All commands except `help` support `--json`. In JSON mode stdout contains exactl
 
 ### version and update
 
-- `xmochi version`: prints `xmochi <version>` (default `dev` for development source builds); JSON mode returns `{"schema":1,"command":"version","run":"...","name":"xmochi","version":"<version>"}`.
-- Versions are compared as semantic versions (SemVer): an optional `v` prefix, numeric comparison of numeric components, prerelease identifier comparison (prerelease is lower than the corresponding normal release), and build metadata `+...` is ignored. `dev` or any other non-semantic version is not comparable.
-- `xmochi update [--json]`: skips the 24-hour cache and actively queries the **latest formal Release** of GitHub `Lixiuxiu559/xMochi` (official latest release metadata; draft/prerelease entries are explicitly rejected), then compares semantic versions with the current version:
-  - Current version equals latest formal Release: result `up_to_date`, exit 0, no download.
-  - Current version is higher: result `local_newer`, exit 0, no downgrade.
-  - Current version is incomparable (such as `dev`): reason `incomparable_version`, exit 2, no network request and no file replacement.
-  - Unsupported platform: reason `unsupported_platform`, exit 2, no file replacement.
-  - No formal Release (including draft/prerelease or 404): `no_release`; no matching platform asset/checksum: `asset_unavailable`; malformed checksum file: `checksum_invalid`; SHA-256 mismatch: `checksum_mismatch`; download failure: `download_failed`; invalid archive: `invalid_asset`; replacement failure: `replace_failed`. All of these exit 2 and preserve the existing installation.
-  - When an update is needed, it downloads `xmochi_<os>_<arch>.tar.gz` and `checksums.txt` from the **resolved fixed version tag only**, verifies SHA-256, extracts the executable, and locates and replaces the **currently running executable path** (the real path after resolving symlinks), never a different copy in another directory. Before replacement it stages and verifies a temp file in the same directory as the target; on Unix it uses an atomic same-directory rename and preserves executable permissions, then re-reads the target to verify SHA-256 and permissions after replacement, rolling back the old binary on failure. The Windows logic renames the old file aside, installs the new file, rolls back on failure, and reports a clear pending-cleanup warning if the old file cannot be deleted while in use (not tested on Windows). It never elevates privileges, never executes remote scripts, and never installs via `curl | sh`.
-  - JSON output includes `schema/command/run/status/exit/reasons/currentVersion/latestVersion/result/message`; successful updates also include `asset/installedPath/checksum` (`checksum` is the verified downloaded asset SHA-256), and cleanup warnings include `warning`. `result` is `updated`, `up_to_date`, `local_newer`, or `failed`.
+- `xmochi version`: prints `xmochi <version>` in the terminal (source builds default to `dev`); in JSON mode it returns `{"schema":1,"command":"version","run":"...","name":"xmochi","version":"<version>"}`.
+- Versions are compared as SemVer: optional `v` prefix, numeric comparison of numeric fields, pre-release precedence (a pre-release sorts below its corresponding formal release), and build metadata `+...` ignored; `dev` and other non-semantic versions are not numerically compared.
+- `xmochi update [--json]`: bypasses the 24-hour cache, actively queries the **latest formal Release** of `Lixiuxiu559/xMochi` (using the official latest release metadata and explicitly rejecting draft/prerelease), and first compares the semantic version with the current version:
+  - Equal to the latest formal release: result `up_to_date`, exit 0, no download.
+  - Current version is newer: result `local_newer`, exit 0, no downgrade.
+  - Current version is incomparable (e.g. `dev`): reason `incomparable_version`, exit 2, no network request and no file replacement.
+  - Unsupported platform: reason `unsupported_platform`, exit 2, no replacement (supported platforms are `darwin`/`linux`/`windows` on `amd64`/`arm64`).
+  - No formal Release (draft/prerelease or 404): `no_release`; missing matching platform asset/checksum: `asset_unavailable`; malformed checksums: `checksum_invalid`; SHA-256 mismatch: `checksum_mismatch`; download failure: `download_failed`; invalid archive: `invalid_asset`; replacement failure: `replace_failed`. All exit 2 and preserve the existing installation.
+  - When an update is needed, it downloads `xmochi_<os>_<arch>.tar.gz` (or `xmochi_windows_<arch>.zip` on Windows) and `checksums.txt` from the **resolved fixed version tag only**, verifies SHA-256, and safely extracts the executable; it locates and replaces the **currently running executable path** (the real path after resolving symlinks; on Windows drive letters, case, and symlinks are handled), never a different copy in another directory. Before replacement it stages and verifies a temp file in the same directory as the target; on Unix it uses an atomic same-directory rename and preserves executable permissions, then re-reads the target to verify SHA-256 and permissions after replacement, rolling back the old binary on failure. On Windows it renames the running old `xmochi.exe` aside, installs and re-verifies the new file, and rolls back on failure; if the old file cannot be deleted because the running process still holds it, the result includes a clear `warning` (JSON `warning` field / stderr message in terminal mode) and keeps the `.xmochi-old-*` backup file so it can be deleted after exiting `xmochi`. It never elevates privileges, never executes remote scripts, and never installs via `curl | sh`.
+  - JSON output fields include `schema/command/run/status/exit/reasons/currentVersion/latestVersion/result/message`; successful updates add `asset/installedPath/checksum` (`checksum` is the verified downloaded asset SHA-256), and cleanup hints add `warning`; `result` is `updated`, `up_to_date`, `local_newer`, or `failed`.
 
 ### Automatic update notification
 
-Enabled by default only in ordinary interactive terminals, with the following boundaries:
+Enabled by default only for ordinary interactive terminals (character-device terminals on macOS/Linux, and real console/ConPTY console handles on Windows; pipes, redirected files, and `NUL`/`/dev/null` are non-interactive), with these boundaries:
 
-- Queries at most once every **24 hours**; the timestamp and latest version are cached at `os.UserCacheDir()/xmochi/update-check.json` (mode `0600`; stores only `checkedAt` and optional `latestVersion`, never project or business data).
-- Uses a short timeout (2 seconds) and runs best-effort after the command; any query, cache read/write, or display failure is **silently ignored** and never changes the command's exit code or stdout.
-- Only when the latest formal Release semantic version is **greater than** the current version does it print a one-line reminder to **stderr** pointing to `xmochi update`; it never installs automatically.
-- Automatic queries are **disabled** when: in a CI environment (non-empty `CI`, `GITHUB_ACTIONS`, `GITLAB_CI`, `TRAVIS`, `CIRCLECI`, `BUILDKITE`, `JENKINS_URL`, `TEAMCITY_VERSION`, `TF_BUILD`, `APPVEYOR`, `CODEBUILD_BUILD_ID`, etc.), on a non-interactive terminal (both stdout and stderr are not interactive terminals, including pipes, redirected files, or `/dev/null`), when `--json` appears anywhere, for development/non-semantic versions, when `XMOCHI_NO_UPDATE_CHECK=1`, and on `update`, `help`/`--help`/`-h`, unknown commands, and similar paths.
-- Queries only access the public Release metadata endpoint and carry no project path, configuration, token, or other project/business data. Tests/isolated environments may override the endpoints with `XMOCHI_UPDATE_API_URL` (release metadata JSON URL) and `XMOCHI_RELEASE_DOWNLOAD_BASE_URL` (fixed-tag asset download base, default `https://github.com/Lixiuxiu559/xMochi/releases/download`); defaults remain the public GitHub URLs.
+- Queries at most once per **24 hours**; the timestamp and latest version are cached in `os.UserCacheDir()/xmochi/update-check.json` (`%LocalAppData%\xmochi` on Windows; `0700` directory and `0600` file on Unix; on Windows the directory is tightened/verified to a protected ACL writable only by the current user plus SYSTEM/Administrators). Only `checkedAt` and optional `latestVersion` are stored; no project or business data.
+- Concurrent invocations are coordinated with a non-blocking exclusive cross-process file lock (`flock` on macOS/Linux, `LockFileEx` on Windows) on `update-check.lock` inside the cache directory; lock failure or contention silently skips. After acquiring the lock it re-reads the 24-hour cache and persists the check time **before** any network request; cache write/replace failures silently skip (zero requests, zero reminders), and post-request cache write failure also suppresses the reminder. On Windows cache replacement uses the same atomic write plus retry for a busy target, and symlink/reparse-point paths are rejected.
+- A short timeout (2 seconds) applies and the check is best-effort after the command finishes; any query, cache, lock, or display failure is **silently ignored** and never changes the original command's exit code or stdout.
+- Only when the latest formal Release semantic version is **greater than** the current version does it print one reminder line to **stderr** suggesting `xmochi update`; it never auto-installs.
+- Automatic checks are **disabled** for CI environments (`CI`, `GITHUB_ACTIONS`, `GITLAB_CI`, `TRAVIS`, `CIRCLECI`, `BUILDKITE`, `JENKINS_URL`, `TEAMCITY_VERSION`, `TF_BUILD`, `APPVEYOR`, `CODEBUILD_BUILD_ID`, etc. non-empty), non-interactive terminals, any invocation containing `--json`, development/non-semantic versions, `XMOCHI_NO_UPDATE_CHECK=1`, and `update`, `help`/`--help`/`-h`, or unknown commands. Explicit `xmochi update` completely bypasses the automatic-check cache and lock. Other platforms (not macOS/Linux/Windows) silently skip.
+- The query only accesses the public Release metadata URL and sends no project path, configuration, token, or other project/business data. Test/isolated environments can override these URLs with `XMOCHI_UPDATE_API_URL` (release metadata JSON URL) and `XMOCHI_RELEASE_DOWNLOAD_BASE_URL` (fixed-tag asset download base, default `https://github.com/Lixiuxiu559/xMochi/releases/download`); defaults remain the public GitHub URLs.
 
 ### init
 
@@ -226,10 +468,11 @@ Read-only baseline file (`baselinePath`, supplied by an external protected path;
 
 ## Known limitations and unimplemented items
 
-- **The first GitHub Release is not published yet**: online one-click installation and the update source are unavailable until the first formal Release publishes prebuilt assets and `checksums.txt`; install/update scripts fail clearly and preserve existing installations. This document does not claim any released version number or working download URL.
-- `baseline propose` only generates local candidates for manual review (in the private state directory); formal baseline publishing, maintainer review, or restore protocols are not implemented; `check` reads only the formal baseline and candidates have no exemption effect.
-- SonarQube remote scanning/upload, in-flight revocation, CI integration, and `baseline` publish/restore facilities are not implemented; `sonar` provides only local offline registration, binding, and status evaluation.
-- The native report adapter currently supports `json-v1` only; adapters for native external analyzer formats are not implemented, and analyzers are never installed automatically.
-- Build, tests, and CLI smoke tests have currently been verified only on macOS arm64; Linux amd64/arm64 is cross-build verified only and not runtime tested on a Linux host; Windows cannot currently be built (POSIX process/filesystem API dependencies), and the Windows file-in-use branches of `install.ps1` and `xmochi update` have not been verified on a real Windows machine.
-- Trust policy, producer registration, and baseline use local file layout and rely on OS file permissions; the MVP does not implement a formal publishing host, lock recovery, independent audit chain, or Windows/Linux runtime verification.
-- Automatic update notification and explicit update access only public GitHub Release metadata/formal assets; prereleases are unsupported; no project data is sent, nothing is installed automatically, user shell profiles/system `PATH` are never modified, and privileges are never elevated.
+- **The first GitHub Release has not been published yet**: online one-click installation and update sources are unavailable until the first formal Release publishes prebuilt assets and `checksums.txt`; installers and updates fail clearly and preserve existing installations. This document makes no claim of a published version number or downloadable URL. Real GitHub Releases/API network paths were not executed in this local validation (local loopback/`file://` mock sources were used instead); the GitHub Actions workflows are included in the source and passed local YAML/static checks and equivalent local commands, but have not yet run on GitHub, so first post-push results remain to be verified.
+- Platform verification scope: macOS arm64 natively passed build, Go tests, CLI/installer/self-update, and auto-notification verification; Windows x64 natively passed build, Go tests, CLI/installer/self-update, and real interactive-console auto-notification verification; Linux amd64 was cross-built and natively ran CLI, `install.sh`, and `xmochi update` verification on Ubuntu 22.04 x86_64 (the full Go test suite was not run on the Linux host; the CI workflow will run it on the Ubuntu runner); `darwin/amd64`, `linux/arm64`, and `windows/arm64` completed six-target cross-build plus archive/checksum/embedded-version checks only and were not run natively on those architectures. On Windows, a few external interpreter test fixtures requiring real `python3` are skipped when Python is not installed, with a native Windows PowerShell fixture covering the same paths.
+- `baseline propose` only produces local candidates for manual review (in the private state directory); formal baseline publication, maintainer approval/recovery protocols are not implemented, and `check` only reads the formal baseline; candidates grant no exemption.
+- SonarQube remote scanning/upload, in-flight revocation, CI integration, and `baseline` publishing/recovery facilities are not implemented; `sonar` only provides local offline registration, binding, and status decisions.
+- The native report adapter currently supports `json-v1`; adapters for external analyzer-native formats are not implemented, and analyzers are never installed automatically.
+- Trust policies, producer registrations, and baselines use a local file layout and rely on OS file permissions; Linux/macOS use `O_NOFOLLOW`, directory identity verification, and POSIX permission bits, while Windows uses reparse-point rejection, root-relative handles, directory identity verification, and a protected ACL writable only by the current user plus SYSTEM/Administrators, with a Job Object for child process trees. On Windows, updating a running `xmochi.exe` may leave an `.xmochi-old-*` backup with a `warning` when the old file cannot be deleted yet; delete it after exiting. The MVP does not implement a formal publishing host, lock recovery, or an independent audit chain.
+- Automatic update notifications and explicit updates only access public GitHub Release metadata/formal assets; pre-releases are unsupported, no project data is sent, nothing is auto-installed, user shell configuration and system `PATH` are never modified, and privileges are never elevated.
+- The test suite requires the Go compiler and Git; a few historical fixtures use optional `python3` and skip when unavailable; the one-click installer scripts are the only user installation entry point, and developers can build directly from source.

@@ -155,7 +155,7 @@ func (pf *proposalFixture) writePolicyArgs(specs []propCheckSpec, baselinePath s
 			"environment": map[string]string{"Go": "1.26.6"}, "dependencies": map[string]string{},
 		}
 		if executionFiles != nil {
-			tc["executionFiles"] = executionFiles
+			tc["executionFiles"] = normalizeExecManifest(executionFiles)
 		}
 		checksTrust[sp.ID] = tc
 		ids = append(ids, sp.ID)
@@ -827,7 +827,7 @@ func buildProposalMarkerTool(t *testing.T, logPath, barrierDir string) string {
 	}
 	srcPath := filepath.Join(dir, "main.go")
 	writeFile(t, srcPath, src, 0o600)
-	out := filepath.Join(dir, "refund-check")
+	out := filepath.Join(dir, testExeName("refund-check"))
 	cmd := exec.Command("go", "build", "-o", out, srcPath)
 	cmd.Dir = dir
 	cmd.Env = append(os.Environ(), "GOTOOLCHAIN=local")
@@ -849,7 +849,7 @@ func buildProposalMetricTool(t *testing.T, logPath string) string {
 	srcText := strings.Replace(proposalMetricToolSource, `logPath := flag.String("log", "", "")`, fmt.Sprintf(`logPath := flag.String("log", %q, "")`, logPath), 1)
 	src := filepath.Join(dir, "main.go")
 	writeFile(t, src, srcText, 0o600)
-	out := filepath.Join(dir, "refund-check")
+	out := filepath.Join(dir, testExeName("refund-check"))
 	cmd := exec.Command("go", "build", "-o", out, src)
 	cmd.Dir = dir
 	cmd.Env = append(os.Environ(), "GOTOOLCHAIN=local")

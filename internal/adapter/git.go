@@ -16,7 +16,6 @@ import (
 	"sort"
 	"strconv"
 	"strings"
-	"syscall"
 	"time"
 	"unicode/utf8"
 
@@ -217,7 +216,7 @@ func rootBoundaryError(err error) string {
 	if errors.Is(err, fs.ErrNotExist) {
 		return ""
 	}
-	if errors.Is(err, syscall.ELOOP) || strings.Contains(err.Error(), "escapes from parent") {
+	if isUnsafeLinkError(err) {
 		return "unsafe_link"
 	}
 	return "unreadable"
@@ -264,7 +263,7 @@ func readWorkspaceEntry(root *os.Root, rel string) (*SnapshotFile, string) {
 			return nil, "unreadable"
 		}
 	}
-	f, err := root.OpenFile(access, os.O_RDONLY|syscall.O_NONBLOCK, 0)
+	f, err := openRootEntryNoBlock(root, access)
 	if err != nil {
 		if rootBoundaryError(err) == "" {
 			return nil, ""
@@ -283,10 +282,7 @@ func readWorkspaceEntry(root *os.Root, rel string) (*SnapshotFile, string) {
 	if err != nil {
 		return nil, "unreadable"
 	}
-	mode := "100644"
-	if st.Mode().Perm()&0o111 != 0 {
-		mode = "100755"
-	}
+	mode := fileSnapshotMode(rel, st)
 	return &SnapshotFile{Path: rel, Mode: mode, Digest: core.DigestBytes(data), Content: data}, ""
 }
 

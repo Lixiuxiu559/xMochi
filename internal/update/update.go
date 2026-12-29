@@ -6,6 +6,7 @@ import (
 	"bytes"
 	"compress/gzip"
 	"context"
+	"crypto/rand"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
@@ -130,7 +131,7 @@ func AssetName(goos, goarch string) (string, bool) {
 
 // SupportedRuntime reports the build targets currently produced and tested.
 func SupportedRuntime(goos, goarch string) bool {
-	return (goos == "darwin" || goos == "linux") && (goarch == "amd64" || goarch == "arm64")
+	return (goos == "darwin" || goos == "linux" || goos == "windows") && (goarch == "amd64" || goarch == "arm64")
 }
 
 // ParseChecksums parses checksums.txt lines in "<sha256>  <filename>" (or
@@ -466,10 +467,10 @@ func resolveExecutablePath(explicit string) (string, error) {
 	if err != nil {
 		return "", fmt.Errorf("cannot inspect current executable: %w", err)
 	}
-	if !fi.Mode().IsRegular() {
+	if !fi.Mode().IsRegular() || isReparseOrSymlink(fi) {
 		return "", fmt.Errorf("current executable is not a regular file")
 	}
-	if fi.Mode().Perm()&0o111 == 0 {
+	if !hasExecutableMode(fi) {
 		return "", fmt.Errorf("current executable has no execute permission")
 	}
 	return abs, nil
@@ -572,11 +573,11 @@ func replaceExecutable(target string, data []byte, goos string) (string, error) 
 	if err != nil {
 		return "", err
 	}
-	if !fi.Mode().IsRegular() {
+	if !fi.Mode().IsRegular() || isReparseOrSymlink(fi) {
 		return "", fmt.Errorf("target executable is not a regular file")
 	}
 	oldMode := fi.Mode().Perm()
-	if oldMode&0o111 == 0 {
+	if !hasExecutableMode(fi) {
 		return "", fmt.Errorf("target executable has no execute permission")
 	}
 	dir := filepath.Dir(target)
@@ -595,11 +596,11 @@ func replaceExecutable(target string, data []byte, goos string) (string, error) 
 		return "", fmt.Errorf("backup current executable: %w", err)
 	}
 	defer os.Remove(backupPath)
-	if err := os.Rename(tmpPath, target); err != nil {
+	if err := renameReplace(tmpPath, target); err != nil {
 		return "", fmt.Errorf("replace executable: %w", err)
 	}
 	if err := verifyFileContent(target, data); err != nil {
-		if rerr := os.Rename(backupPath, target); rerr != nil {
+		if rerr := renameReplace(backupPath, target); rerr != nil {
 			return "", fmt.Errorf("verify installed executable: %v; rollback failed: %v", err, rerr)
 		}
 		return "", fmt.Errorf("verify installed executable: %w (previous binary restored)", err)
@@ -608,39 +609,49 @@ func replaceExecutable(target string, data []byte, goos string) (string, error) 
 	if err != nil {
 		return "", fmt.Errorf("cannot verify installed executable metadata: %w", err)
 	}
-	if !nfi.Mode().IsRegular() || nfi.Mode().Perm() != oldMode {
-		if rerr := os.Rename(backupPath, target); rerr != nil {
+	if !executableModeMatches(nfi, oldMode) {
+		if rerr := renameReplace(backupPath, target); rerr != nil {
 			return "", fmt.Errorf("installed executable permissions changed; rollback failed: %v", rerr)
 		}
 		return "", fmt.Errorf("installed executable permissions changed (previous binary restored)")
 	}
 	warning := ""
-	if err := os.Remove(backupPath); err != nil {
+	if err := removeBackup(backupPath); err != nil {
 		warning = "previous executable backup could not be removed: " + backupPath
 	}
 	return warning, nil
 }
 
 func replaceExecutableWindows(target, tmpPath string, data []byte) (string, error) {
-	oldPath := tmpPath + ".old"
-	if err := os.Rename(target, oldPath); err != nil {
+	dir := filepath.Dir(target)
+	var rnd [8]byte
+	_, _ = rand.Read(rnd[:])
+	oldPath := filepath.Join(dir, ".xmochi-old-"+hex.EncodeToString(rnd[:])+filepath.Ext(target))
+	if err := renameReplace(target, oldPath); err != nil {
 		return "", fmt.Errorf("cannot move running executable aside: %w", err)
 	}
-	if err := os.Rename(tmpPath, target); err != nil {
-		if rerr := os.Rename(oldPath, target); rerr != nil {
-			return "", fmt.Errorf("replace executable: %v; rollback failed: %v (previous binary at %s)", err, rerr, oldPath)
+	rollback := func(cause error, prefix string) (string, error) {
+		_ = os.Remove(target)
+		if rerr := renameReplace(oldPath, target); rerr != nil {
+			return "", fmt.Errorf("%s: %v; rollback failed: %v (previous binary at %s)", prefix, cause, rerr, oldPath)
 		}
-		return "", fmt.Errorf("replace executable: %w (previous binary restored)", err)
+		return "", fmt.Errorf("%s: %w (previous binary restored)", prefix, cause)
+	}
+	if err := renameReplace(tmpPath, target); err != nil {
+		return rollback(err, "replace executable")
 	}
 	if err := verifyFileContent(target, data); err != nil {
-		_ = os.Remove(target)
-		if rerr := os.Rename(oldPath, target); rerr != nil {
-			return "", fmt.Errorf("verify installed executable: %v; rollback failed: %v (previous binary at %s)", err, rerr, oldPath)
-		}
-		return "", fmt.Errorf("verify installed executable: %w (previous binary restored)", err)
+		return rollback(err, "verify installed executable")
+	}
+	nfi, err := os.Lstat(target)
+	if err != nil {
+		return rollback(err, "cannot verify installed executable metadata")
+	}
+	if nfi == nil || !nfi.Mode().IsRegular() || isReparseOrSymlink(nfi) {
+		return rollback(fmt.Errorf("installed executable is not a regular file"), "verify installed executable")
 	}
 	warning := ""
-	if err := os.Remove(oldPath); err != nil {
+	if err := removeBackup(oldPath); err != nil {
 		warning = "previous executable could not be removed yet; it is pending cleanup at " + oldPath
 	}
 	return warning, nil
@@ -670,7 +681,7 @@ func RunUpdate(opts Options) Outcome {
 	}
 	if !SupportedRuntime(goos, goarch) {
 		out.Reason = "unsupported_platform"
-		out.Message = fmt.Sprintf("platform %s/%s is not a supported xMochi build target (supported: darwin/linux on amd64/arm64)", goos, goarch)
+		out.Message = fmt.Sprintf("platform %s/%s is not a supported xMochi build target (supported: darwin/linux/windows on amd64/arm64)", goos, goarch)
 		return out
 	}
 	assetName, ok := AssetName(goos, goarch)

@@ -188,7 +188,7 @@ func buildR3GenericTool(t *testing.T) string {
 	srcDir := t.TempDir()
 	mainPath := filepath.Join(srcDir, "main.go")
 	writeFile(t, mainPath, toolSource, 0o600)
-	toolPath := filepath.Join(t.TempDir(), "refund-check")
+	toolPath := filepath.Join(t.TempDir(), testExeName("refund-check"))
 	cmd := exec.Command("go", "build", "-o", toolPath, mainPath)
 	cmd.Dir = srcDir
 	cmd.Env = append(os.Environ(), "GOTOOLCHAIN=local")

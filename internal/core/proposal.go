@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"path"
+	"runtime"
 	"sort"
 	"strconv"
 	"strings"
@@ -500,9 +501,47 @@ func ComputeProposalDigest(p *BaselineProposal) string {
 	return hex.EncodeToString(h[:])
 }
 
+// IsDriveAbsoluteExecutionPath reports whether k is a slash-separated
+// Windows drive-absolute path such as C:/dir/file.exe.
+func IsDriveAbsoluteExecutionPath(k string) bool {
+	if len(k) < 4 || k[1] != ':' || k[2] != '/' {
+		return false
+	}
+	c := k[0]
+	return (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z')
+}
+
+// IsAbsoluteExecutionPath reports whether a cleaned executionFiles key is an
+// absolute path in the current platform's semantics: a POSIX root path on
+// Unix-like systems, plus Windows drive-absolute paths on Windows.
+func IsAbsoluteExecutionPath(k string) bool {
+	if strings.HasPrefix(k, "/") {
+		return true
+	}
+	return runtime.GOOS == "windows" && IsDriveAbsoluteExecutionPath(k)
+}
+
+// NormalizeExecutionPathKey canonicalizes the drive letter of a Windows
+// drive-absolute execution path for case-insensitive comparison. Keys on
+// non-Windows platforms and non-drive keys are returned unchanged.
+func NormalizeExecutionPathKey(k string) string {
+	if runtime.GOOS != "windows" || !IsDriveAbsoluteExecutionPath(k) {
+		return k
+	}
+	if k[0] >= 'a' && k[0] <= 'z' {
+		b := []byte(k)
+		b[0] = b[0] - ('a' - 'A')
+		return string(b)
+	}
+	return k
+}
+
 // ValidExecutionFilePath validates protected executionFiles manifest keys:
-// either a clean absolute Unix path or a clean project-relative slash path
+// either a clean absolute path or a clean project-relative slash path
 // without traversal, backslashes, control bytes or non-normalized segments.
+// POSIX paths may contain colons. On Windows, colons are only accepted as the
+// drive letter of a drive-absolute path; alternate data streams, relative
+// colons, drive-relative paths and multiple colons are rejected.
 func ValidExecutionFilePath(k string) bool {
 	if k == "" || len(k) > 4096 || !utf8.ValidString(k) || strings.TrimSpace(k) != k {
 		return false
@@ -517,6 +556,12 @@ func ValidExecutionFilePath(k string) bool {
 	}
 	if path.Clean(k) != k {
 		return false
+	}
+	if runtime.GOOS == "windows" && strings.Contains(k, ":") {
+		if !IsDriveAbsoluteExecutionPath(k) || strings.Contains(k[3:], ":") {
+			return false
+		}
+		return true
 	}
 	if strings.HasPrefix(k, "/") {
 		return true

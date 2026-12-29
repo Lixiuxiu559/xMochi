@@ -4,10 +4,8 @@ import (
 	"errors"
 	"os"
 	"os/exec"
-	"path/filepath"
-	"strings"
-	"syscall"
 	"time"
+
 	"github.com/Lixiuxiu559/xMochi/internal/core"
 )
 
@@ -18,105 +16,6 @@ type streamResult struct {
 	data      []byte
 	truncated bool
 	done      bool
-}
-
-func lookPathSafe(name, pathEnv string) (string, bool) {
-	if name == "" || strings.Contains(name, "/") {
-		return "", false
-	}
-	for _, dir := range filepath.SplitList(pathEnv) {
-		if dir == "" || !filepath.IsAbs(dir) {
-			continue
-		}
-		cand := filepath.Join(dir, name)
-		fi, err := os.Stat(cand)
-		if err != nil || fi.IsDir() || fi.Mode().Perm()&0o111 == 0 {
-			continue
-		}
-		return cand, true
-	}
-	return "", false
-}
-
-func resolveExecutable(dir, name string) (string, string) {
-	if name == "" {
-		return "", "empty argv0"
-	}
-	if strings.ContainsRune(name, 0) {
-		return "", "NUL in argv0"
-	}
-	if filepath.IsAbs(name) {
-		fi, err := os.Stat(name)
-		if err != nil {
-			if os.IsNotExist(err) {
-				return "", "missing"
-			}
-			return "", err.Error()
-		}
-		if fi.IsDir() {
-			return "", "not a file"
-		}
-		return name, ""
-	}
-	if strings.Contains(name, "/") {
-		cand := filepath.Join(dir, filepath.FromSlash(name))
-		rel, err := filepath.Rel(dir, cand)
-		if err != nil || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
-			return "", "executable escapes working directory"
-		}
-		if err := checkNoSymlinkPath(cand); err != nil {
-			return "", err.Error()
-		}
-		fi, err := os.Lstat(cand)
-		if err != nil {
-			if os.IsNotExist(err) {
-				return "", "missing"
-			}
-			return "", err.Error()
-		}
-		if fi.Mode()&os.ModeSymlink != 0 || !fi.Mode().IsRegular() {
-			return "", "unsafe executable file"
-		}
-		if fi.Mode().Perm()&0o111 == 0 {
-			return "", "executable permission missing"
-		}
-		return cand, ""
-	}
-	pathEnv := os.Getenv("PATH")
-	exe, ok := lookPathSafe(name, pathEnv)
-	if !ok {
-		return "", "missing"
-	}
-	return exe, ""
-}
-
-func buildExecEnv(execTmp string) []string {
-	home := filepath.Join(execTmp, "home")
-	tmp := filepath.Join(execTmp, "tmp")
-	gocache := filepath.Join(execTmp, "gocache")
-	gopath := filepath.Join(execTmp, "gopath")
-	tmpOut := filepath.Join(execTmp, "output")
-	for _, d := range []string{home, tmp, gocache, gopath, tmpOut} {
-		_ = os.MkdirAll(d, 0o700)
-	}
-	return []string{
-		"PATH=" + os.Getenv("PATH"),
-		"HOME=" + home,
-		"TMPDIR=" + tmp,
-		"TMP=" + tmp,
-		"TEMP=" + tmp,
-		"GOCACHE=" + gocache,
-		"GOPATH=" + gopath,
-		"GOMODCACHE=" + filepath.Join(gopath, "pkg", "mod"),
-		"GOTOOLCHAIN=local",
-		"GOPROXY=off",
-		"LANG=C.UTF-8",
-		"LC_ALL=C.UTF-8",
-		"TZ=UTC",
-		"XDG_CACHE_HOME=" + filepath.Join(execTmp, "cache"),
-		"XDG_CONFIG_HOME=" + filepath.Join(execTmp, "config"),
-		"XDG_DATA_HOME=" + filepath.Join(execTmp, "data"),
-	}
 }
 
 func readStream(f *os.File, max int64, resCh chan<- streamResult, overflowCh chan<- struct{}) {
@@ -155,38 +54,19 @@ func readStream(f *os.File, max int64, resCh chan<- streamResult, overflowCh cha
 	}
 }
 
-func groupAlive(pgid int) bool {
-	if pgid <= 0 {
-		return false
-	}
-	err := syscall.Kill(-pgid, 0)
-	if err == nil {
-		return true
-	}
-	return !errors.Is(err, syscall.ESRCH)
-}
-
-func signalGroup(pgid int, sig syscall.Signal) {
-	if pgid > 0 {
-		_ = syscall.Kill(-pgid, sig)
-	}
-}
-
-func waitGroupEmpty(pgid int, d time.Duration) bool {
-	deadline := time.Now().Add(d)
-	for {
-		if !groupAlive(pgid) {
-			return true
-		}
-		if time.Now().After(deadline) {
-			return false
-		}
-		time.Sleep(10 * time.Millisecond)
-	}
+// managedProcess abstracts the platform process boundary: POSIX uses a
+// dedicated process group, Windows uses a Job Object with kill-on-close.
+type managedProcess interface {
+	Wait() error
+	SignalTerminate()
+	SignalKill()
+	HasLiveMembers() bool
+	WaitEmpty(d time.Duration) bool
+	Close()
 }
 
 // RunProcess executes a native check inside a clean process boundary with
-// capped streams, a process group and bounded cleanup.
+// capped streams, an isolated process tree and bounded cleanup.
 func RunProcess(spec ExecSpec) ExecResult {
 	var res ExecResult
 	if len(spec.Argv) == 0 {
@@ -219,9 +99,6 @@ func RunProcess(spec ExecSpec) ExecResult {
 		return res
 	}
 	res.ExecTmp = execTmp
-	defer func() {
-		// Caller may override cleanup when boundary unconfirmed.
-	}()
 	if spec.Cancel != nil {
 		select {
 		case <-spec.Cancel:
@@ -255,16 +132,8 @@ func RunProcess(spec ExecSpec) ExecResult {
 		_ = os.RemoveAll(execTmp)
 		return res
 	}
-	cmd := &exec.Cmd{
-		Path:        exe,
-		Args:        append([]string(nil), spec.Argv...),
-		Dir:         spec.Dir,
-		Env:         buildExecEnv(execTmp),
-		Stdout:      outW,
-		Stderr:      errW,
-		SysProcAttr: &syscall.SysProcAttr{Setpgid: true},
-	}
-	if err := cmd.Start(); err != nil {
+	proc, err := startManagedProcess(exe, spec.Argv, spec.Dir, buildExecEnv(execTmp), outW, errW)
+	if err != nil {
 		outR.Close()
 		outW.Close()
 		errR.Close()
@@ -277,11 +146,11 @@ func RunProcess(spec ExecSpec) ExecResult {
 		_ = os.RemoveAll(execTmp)
 		return res
 	}
+	defer proc.Close()
 	_ = outW.Close()
 	_ = errW.Close()
-	pgid := cmd.Process.Pid
 	waitCh := make(chan error, 1)
-	go func() { waitCh <- cmd.Wait() }()
+	go func() { waitCh <- proc.Wait() }()
 	outCh := make(chan streamResult, 1)
 	errCh := make(chan streamResult, 1)
 	overflowCh := make(chan struct{}, 1)
@@ -290,14 +159,14 @@ func RunProcess(spec ExecSpec) ExecResult {
 
 	abort := func(flag *bool) {
 		*flag = true
-		signalGroup(pgid, syscall.SIGTERM)
+		proc.SignalTerminate()
 		timer := time.NewTimer(spec.Grace)
 		defer timer.Stop()
 		select {
 		case <-waitCh:
 			res.HasExit = true
 		case <-timer.C:
-			signalGroup(pgid, syscall.SIGKILL)
+			proc.SignalKill()
 			timer2 := time.NewTimer(2 * time.Second)
 			select {
 			case <-waitCh:
@@ -306,8 +175,8 @@ func RunProcess(spec ExecSpec) ExecResult {
 			}
 			timer2.Stop()
 		}
-		// Always clear the entire group after the grace period.
-		signalGroup(pgid, syscall.SIGKILL)
+		// Always clear the entire tree after the grace period.
+		proc.SignalKill()
 	}
 
 	timer := time.NewTimer(spec.Timeout)
@@ -321,7 +190,6 @@ func RunProcess(spec ExecSpec) ExecResult {
 			waited = true
 		case <-timer.C:
 			abort(&res.TimedOut)
-			// waitCh may have been consumed inside abort
 			select {
 			case waitErr = <-waitCh:
 			default:
@@ -344,12 +212,11 @@ func RunProcess(spec ExecSpec) ExecResult {
 		}
 	}
 
-	// Collect stream results; descendants that escaped the group and hold the
-	// pipes open are treated as an abnormal process boundary.
-	if !res.TimedOut && !res.Canceled && !res.OutputLimit && groupAlive(pgid) {
-		// Parent may have exited while descendants are alive.
+	// Collect stream results; descendants that released the direct child while
+	// keeping the pipes open are treated as an abnormal process boundary.
+	if !res.TimedOut && !res.Canceled && !res.OutputLimit && proc.HasLiveMembers() {
 		res.ProcessLeak = true
-		signalGroup(pgid, syscall.SIGKILL)
+		proc.SignalKill()
 	}
 	readTimeout := 1 * time.Second
 	if res.TimedOut || res.Canceled || res.OutputLimit || res.ProcessLeak {
@@ -373,11 +240,12 @@ func RunProcess(spec ExecSpec) ExecResult {
 			outDone, errDone = true, true
 		}
 	}
-	// Ensure group is empty; any survivor means cleanup cannot be confirmed.
-	if groupAlive(pgid) {
-		signalGroup(pgid, syscall.SIGKILL)
+	// Ensure the process tree is empty; any survivor means cleanup cannot be
+	// confirmed.
+	if proc.HasLiveMembers() {
+		proc.SignalKill()
 	}
-	if !waitGroupEmpty(pgid, 2*time.Second) {
+	if !proc.WaitEmpty(2 * time.Second) {
 		res.CleanupUnconfirmed = true
 		res.LeftoverDir = execTmp
 		res.BoundaryNote = "process group still has live members after cleanup"
@@ -398,7 +266,6 @@ func RunProcess(spec ExecSpec) ExecResult {
 	}
 	if res.LeftoverDir == "" {
 		_ = os.RemoveAll(execTmp)
-		res.ExecTmp = ""
 	}
 	return res
 }

@@ -113,7 +113,7 @@ func twoCheckHarness(t *testing.T, gateMode string) (*harness, string, string) {
 		}
 		gate["id"] = "z-gate"
 		gate["required"] = false
-		gate["argv"] = []string{"tools/refund-check", "--json", "--log", gateLog, "--control", gateControl}
+		gate["argv"] = []string{refundCheckRel(), "--json", "--log", gateLog, "--control", gateControl}
 		m["checks"] = append(checks, gate)
 	})
 	rewriteHarnessTrust(t, h, func(m map[string]any) {
@@ -123,7 +123,7 @@ func twoCheckHarness(t *testing.T, gateMode string) (*harness, string, string) {
 		for k, v := range base {
 			gate[k] = v
 		}
-		gate["argv"] = []string{"tools/refund-check", "--json", "--log", gateLog, "--control", gateControl}
+		gate["argv"] = []string{refundCheckRel(), "--json", "--log", gateLog, "--control", gateControl}
 		checks["z-gate"] = gate
 	})
 	rewriteHarnessReg(t, h, func(m map[string]any) {
@@ -220,11 +220,11 @@ func TestCase10FinalDecisionRevocationAndTrustChange(t *testing.T) {
 	writeFile(t, h2.srcPath, fixedSource, 0o644)
 	rewriteHarnessConfig(t, h2, func(m map[string]any) {
 		chk := m["checks"].([]any)[0].(map[string]any)
-		chk["argv"] = []string{"tools/refund-check", "--json", "--sleepms", "700", "--log", h2.logPath}
+		chk["argv"] = []string{refundCheckRel(), "--json", "--sleepms", "700", "--log", h2.logPath}
 	})
 	rewriteHarnessTrust(t, h2, func(m map[string]any) {
 		chk := m["projects"].(map[string]any)["demo"].(map[string]any)["checks"].(map[string]any)["refund"].(map[string]any)
-		chk["argv"] = []string{"tools/refund-check", "--json", "--sleepms", "700", "--log", h2.logPath}
+		chk["argv"] = []string{refundCheckRel(), "--json", "--sleepms", "700", "--log", h2.logPath}
 	})
 	done2 := make(chan core.CheckOutput, 1)
 	go func() { done2 <- h2.check(app.CheckRequest{Mode: "full"}) }()
@@ -286,9 +286,7 @@ func TestCase11SealedInputsVerification(t *testing.T) {
 	// Unreadable inputs.bin.
 	dir2 := sealedDir(r2Run)
 	in2 := filepath.Join(dir2, "inputs.bin")
-	if err := os.Chmod(in2, 0o000); err != nil {
-		t.Fatal(err)
-	}
+	releaseUnreadable := makeInputsUnreadable(t, in2)
 	unread := h.check(app.CheckRequest{Mode: "full"})
 	if unread.Exit != 0 || unread.Items[0].Source != "executed" || h.logLines() != count0+2 {
 		t.Fatalf("unreadable inputs.bin must force re-execution: %+v count=%d", unread.Items[0], h.logLines())
@@ -305,8 +303,8 @@ func TestCase11SealedInputsVerification(t *testing.T) {
 	if missing.Exit != 0 || missing.Items[0].Source != "executed" || h.logLines() != count0+3 {
 		t.Fatalf("missing inputs.bin must force re-execution: %+v count=%d", missing.Items[0], h.logLines())
 	}
-	// Restore unreadable mode for cleanup convenience.
-	_ = os.Chmod(in2, 0o400)
+	// Restore unreadable path/mode for cleanup convenience.
+	releaseUnreadable()
 }
 
 func TestCase12MultiSealAndConflictDetection(t *testing.T) {
@@ -322,7 +320,7 @@ func TestCase12MultiSealAndConflictDetection(t *testing.T) {
 			second[k] = v
 		}
 		second["id"] = "z-second"
-		second["argv"] = []string{"tools/refund-check", "--json", "--log", secondLog}
+		second["argv"] = []string{refundCheckRel(), "--json", "--log", secondLog}
 		m["checks"] = append(checks, second)
 	})
 	rewriteHarnessTrust(t, h, func(m map[string]any) {
@@ -332,7 +330,7 @@ func TestCase12MultiSealAndConflictDetection(t *testing.T) {
 		for k, v := range base {
 			second[k] = v
 		}
-		second["argv"] = []string{"tools/refund-check", "--json", "--log", secondLog}
+		second["argv"] = []string{refundCheckRel(), "--json", "--log", secondLog}
 		checks["z-second"] = second
 	})
 	rewriteHarnessReg(t, h, func(m map[string]any) {

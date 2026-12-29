@@ -83,7 +83,7 @@ func stateOpenErr(component string, err error) error {
 	if os.IsNotExist(err) {
 		return err
 	}
-	if errors.Is(err, syscall.ELOOP) || strings.Contains(err.Error(), "escapes from parent") {
+	if isUnsafeLinkError(err) {
 		return xerr("unsafe_link", "state path contains a symlink: "+component)
 	}
 	if errors.Is(err, syscall.ENOTDIR) {
@@ -102,7 +102,7 @@ func verifyStateChain(root string, parts []string, expected []stateDirStep) erro
 	}
 	for i, part := range parts {
 		fi, lerr := cur.Lstat(part)
-		if lerr != nil || fi.Mode()&os.ModeSymlink != 0 || !fi.IsDir() || !os.SameFile(fi, expected[i].info) {
+		if lerr != nil || isLinkOrReparse(fi) || !fi.IsDir() || !os.SameFile(fi, expected[i].info) {
 			cur.Close()
 			return xerr("identity_changed", "state path identity changed at "+part)
 		}
@@ -150,6 +150,7 @@ func walkStateDir(path string, perm os.FileMode, create, chmodFinal bool) error 
 		}
 	}()
 	var chain []stateDirStep
+	created := false
 	for idx, part := range parts {
 		fi, lerr := cur.Lstat(part)
 		if lerr != nil {
@@ -167,13 +168,16 @@ func walkStateDir(path string, perm os.FileMode, create, chmodFinal bool) error 
 				if merr != nil && !os.IsExist(merr) {
 					return stateOpenErr(part, merr)
 				}
+				if merr == nil {
+					created = true
+				}
 				fi, lerr = cur.Lstat(part)
 			}
 			if lerr != nil {
 				return stateOpenErr(part, lerr)
 			}
 		}
-		if fi.Mode()&os.ModeSymlink != 0 {
+		if isLinkOrReparse(fi) {
 			return xerr("unsafe_link", "state path contains a symlink: "+part)
 		}
 		if !fi.IsDir() {
@@ -225,6 +229,9 @@ func walkStateDir(path string, perm os.FileMode, create, chmodFinal bool) error 
 			return cerr
 		}
 	} else if err := verifyStateChain(root, parts, chain); err != nil {
+		return err
+	}
+	if err := protectDirPlatform(abs, perm, created, create || chmodFinal); err != nil {
 		return err
 	}
 	return nil
@@ -298,14 +305,13 @@ func (e *Env) Now() time.Time {
 	return time.Now()
 }
 
-// checkNoSymlinkPath ensures no existing component of absPath is a symlink.
+// checkNoSymlinkPath ensures no existing component of absPath is a symlink
+// or Windows reparse point.
 func checkNoSymlinkPath(absPath string) error {
 	absPath = filepath.Clean(absPath)
-	cur := string(filepath.Separator)
-	for _, part := range strings.Split(strings.TrimPrefix(absPath, string(filepath.Separator)), string(filepath.Separator)) {
-		if part == "" {
-			continue
-		}
+	root, parts := splitStatePath(absPath)
+	cur := root
+	for _, part := range parts {
 		cur = filepath.Join(cur, part)
 		fi, err := os.Lstat(cur)
 		if os.IsNotExist(err) {
@@ -314,7 +320,7 @@ func checkNoSymlinkPath(absPath string) error {
 		if err != nil {
 			return err
 		}
-		if fi.Mode()&os.ModeSymlink != 0 {
+		if isLinkOrReparse(fi) {
 			return &XError{Code: "unsafe_link", Message: "path contains a symlink: " + cur}
 		}
 	}
@@ -329,20 +335,16 @@ func readNoSymlink(path string, max int64) ([]byte, error) {
 	if err != nil {
 		return nil, err
 	}
-	if fi.Mode()&os.ModeSymlink != 0 {
+	if isLinkOrReparse(fi) {
 		return nil, &XError{Code: "unsafe_link", Message: "refusing to follow symlink: " + filepath.Base(path)}
 	}
 	if !fi.Mode().IsRegular() {
 		return nil, &XError{Code: "invalid_file", Message: "not a regular file: " + filepath.Base(path)}
 	}
-	fd, err := syscall.Open(path, syscall.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0)
+	f, err := openReadNoFollow(path)
 	if err != nil {
-		if errors.Is(err, syscall.ELOOP) {
-			return nil, &XError{Code: "unsafe_link", Message: "refusing to follow symlink"}
-		}
 		return nil, err
 	}
-	f := os.NewFile(uintptr(fd), path)
 	defer f.Close()
 	st, err := f.Stat()
 	if err != nil {
@@ -383,11 +385,10 @@ func writeExclusive(path string, data []byte, mode os.FileMode) error {
 	if err := checkNoSymlinkPath(path); err != nil {
 		return err
 	}
-	fd, err := syscall.Open(path, syscall.O_WRONLY|syscall.O_CREAT|syscall.O_EXCL|syscall.O_NOFOLLOW, uint32(mode.Perm()))
+	f, err := writeExclusiveOpen(path, mode)
 	if err != nil {
 		return err
 	}
-	f := os.NewFile(uintptr(fd), path)
 	ok := false
 	defer func() {
 		if !ok {
@@ -410,15 +411,6 @@ func writeExclusive(path string, data []byte, mode os.FileMode) error {
 	}
 	ok = true
 	return nil
-}
-
-func syncDir(dir string) error {
-	f, err := os.Open(dir)
-	if err != nil {
-		return err
-	}
-	defer f.Close()
-	return f.Sync()
 }
 
 // WriteFileAtomic writes temp + fsync + rename in the target directory,
@@ -464,7 +456,7 @@ func WriteFileAtomic(root, rel string, data []byte, perm os.FileMode) (createdDi
 		return createdDirs, err
 	}
 	if fi, err := os.Lstat(full); err == nil {
-		if fi.Mode()&os.ModeSymlink != 0 {
+		if isLinkOrReparse(fi) {
 			return createdDirs, xerr("unsafe_link", "refusing symlink target")
 		}
 		if !fi.Mode().IsRegular() {
@@ -476,7 +468,7 @@ func WriteFileAtomic(root, rel string, data []byte, perm os.FileMode) (createdDi
 	var rnd [8]byte
 	_, _ = rand.Read(rnd[:])
 	tmp := filepath.Join(dir, "."+filepath.Base(full)+".tmp-"+hex.EncodeToString(rnd[:]))
-	fd, err := syscall.Open(tmp, syscall.O_WRONLY|syscall.O_CREAT|syscall.O_EXCL|syscall.O_NOFOLLOW, uint32(perm.Perm()))
+	f, err := writeExclusiveOpen(tmp, perm)
 	if err != nil {
 		return createdDirs, err
 	}
@@ -486,7 +478,6 @@ func WriteFileAtomic(root, rel string, data []byte, perm os.FileMode) (createdDi
 			_ = os.Remove(tmp)
 		}
 	}()
-	f := os.NewFile(uintptr(fd), tmp)
 	if _, err := f.Write(data); err != nil {
 		f.Close()
 		return createdDirs, err
@@ -502,7 +493,7 @@ func WriteFileAtomic(root, rel string, data []byte, perm os.FileMode) (createdDi
 	if err := f.Close(); err != nil {
 		return createdDirs, err
 	}
-	if err := os.Rename(tmp, full); err != nil {
+	if err := renameReplace(tmp, full); err != nil {
 		return createdDirs, err
 	}
 	cleanup = false
@@ -532,7 +523,7 @@ func (e *Env) AcquireLock(name string) (func(), error) {
 	}
 	p := filepath.Join(lockDir, name+".lock")
 	if fi, err := os.Lstat(p); err == nil {
-		if fi.Mode()&os.ModeSymlink != 0 {
+		if isLinkOrReparse(fi) {
 			return nil, xerr("unsafe_link", "lock path is a symlink")
 		}
 		if !fi.Mode().IsRegular() {
@@ -541,17 +532,20 @@ func (e *Env) AcquireLock(name string) (func(), error) {
 	} else if !os.IsNotExist(err) {
 		return nil, err
 	}
-	fd, err := syscall.Open(p, syscall.O_RDWR|syscall.O_CREAT|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0o600)
+	f, err := openLockFile(p)
 	if err != nil {
 		return nil, err
 	}
-	if err := syscall.Flock(fd, syscall.LOCK_EX|syscall.LOCK_NB); err != nil {
-		syscall.Close(fd)
-		return nil, xerr("lock_busy", "project write lock is held by another process")
+	if err := lockExclusiveNoWait(f); err != nil {
+		_ = f.Close()
+		if errors.Is(err, errLockBusy) {
+			return nil, xerr("lock_busy", "project write lock is held by another process")
+		}
+		return nil, err
 	}
 	return func() {
-		_ = syscall.Flock(fd, syscall.LOCK_UN)
-		_ = syscall.Close(fd)
+		_ = unlockFile(f)
+		_ = f.Close()
 	}, nil
 }
 
@@ -617,7 +611,7 @@ func (e *Env) SealedRoot(project, producer string) string {
 
 func (e *Env) CheckProtected(path string, mustExist bool) error {
 	rel, err := filepath.Rel(e.StateDir, path)
-	if err != nil || rel == ".." || strings.HasPrefix(rel, "../") {
+	if err != nil || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) || filepath.IsAbs(rel) {
 		return xerr("untrusted_source", "path is not inside protected state dir")
 	}
 	if err := checkNoSymlinkPath(path); err != nil {
@@ -633,8 +627,7 @@ func (e *Env) CheckProtected(path string, mustExist bool) error {
 		cur = filepath.Join(cur, seg)
 		components = append(components, cur)
 	}
-	uid := os.Getuid()
-	for i, c := range components {
+	for _, c := range components {
 		fi, err := os.Lstat(c)
 		if err != nil {
 			if os.IsNotExist(err) && !mustExist {
@@ -642,19 +635,11 @@ func (e *Env) CheckProtected(path string, mustExist bool) error {
 			}
 			return err
 		}
-		if fi.Mode()&os.ModeSymlink != 0 {
+		if isLinkOrReparse(fi) {
 			return xerr("unsafe_link", "protected path contains symlink")
 		}
-		if i > 0 || c == path {
-			// permission/owner checks for parent components; state root too.
-		}
-		if fi.Mode().Perm()&0o022 != 0 {
-			return xerr("untrusted_source", "protected path is group/other writable")
-		}
-		if st, ok := fi.Sys().(*syscall.Stat_t); ok {
-			if int(st.Uid) != uid {
-				return xerr("untrusted_source", "protected path owner mismatch")
-			}
+		if err := checkProtectedPathPlatform(c, fi); err != nil {
+			return err
 		}
 	}
 	return nil

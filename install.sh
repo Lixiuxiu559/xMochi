@@ -28,7 +28,7 @@ os_name=$(uname -s 2>/dev/null || true)
 case "$os_name" in
   Darwin) goos="darwin" ;;
   Linux) goos="linux" ;;
-  *) die "unsupported operating system: ${os_name:-unknown} (supported: macOS/Darwin, Linux)" ;;
+  *) die "unsupported operating system: ${os_name:-unknown} (supported: macOS/Darwin, Linux; on Windows use install.ps1 in PowerShell)" ;;
 esac
 arch_name=$(uname -m 2>/dev/null || true)
 case "$arch_name" in
@@ -50,7 +50,11 @@ esac
 while [ "$INSTALL_DIR" != "/" ] && [ "${INSTALL_DIR%/}" != "$INSTALL_DIR" ]; do
   INSTALL_DIR="${INSTALL_DIR%/}"
 done
+if [ "$INSTALL_DIR" = "/" ]; then
+  die "XMOCHI_INSTALL_DIR must not be the filesystem root"
+fi
 
+command -v awk >/dev/null 2>&1 || die "required command not found: awk"
 command -v mktemp >/dev/null 2>&1 || die "required command not found: mktemp"
 command -v tar >/dev/null 2>&1 || die "required command not found: tar"
 if ! command -v curl >/dev/null 2>&1 && ! command -v wget >/dev/null 2>&1; then
@@ -106,18 +110,32 @@ if ! download "$base/$asset" "$STAGE_DIR/$asset"; then
   die "failed to download $asset from $base (no matching Release asset for ${goos}/${goarch} yet; existing installation unchanged)"
 fi
 
-want=$(awk -v f="$asset" '
+want=$(awk -v target="$asset" '
+  function fail() { bad = 1; exit 1 }
   {
-    name = $2
-    sub(/^\r$/, "", name)
+    line = $0
+    sub(/\r$/, "", line)
+    if (line == "") next
+    if (line ~ /^[ \t]/ || line ~ /[ \t]$/) fail()
+    if (split(line, f, /[ \t]+/) != 2) fail()
+    h = f[1]
+    name = f[2]
+    if (length(h) != 64 || h !~ /^[0-9A-Fa-f]+$/) fail()
+    h = tolower(h)
     sub(/^\*/, "", name)
-    if (name == f) {
-      print tolower($1)
-      count++
+    if (name == "" || name == "." || name == ".." || name ~ /[\/\\]/) fail()
+    if (seen[name]++) fail()
+    total++
+    if (name == target) {
+      matches++
+      value = h
     }
   }
-  END { if (count != 1) exit 1 }
-' "$STAGE_DIR/checksums.txt") || die "checksums.txt has no unique entry for $asset (existing installation unchanged)"
+  END {
+    if (bad || matches != 1 || total == 0) exit 1
+    print value
+  }
+' "$STAGE_DIR/checksums.txt") || die "checksums.txt is invalid or has no unique entry for $asset (existing installation unchanged)"
 case "$want" in
   *[!0-9a-f]*|"") die "checksums.txt has an invalid SHA-256 entry for $asset (existing installation unchanged)" ;;
 esac
@@ -132,12 +150,21 @@ if [ "$got" != "$want" ]; then
   die "SHA-256 mismatch for $asset (expected $want, got $got; existing installation unchanged)"
 fi
 
+if ! listing=$(tar -tzf "$STAGE_DIR/$asset"); then
+  die "failed to inspect archive $asset (existing installation unchanged)"
+fi
+case "$listing" in
+  "xmochi") member="xmochi" ;;
+  "./xmochi") member="./xmochi" ;;
+  *) die "archive $asset must contain exactly one root file xmochi (existing installation unchanged)" ;;
+esac
+
 mkdir "$STAGE_DIR/unpack" || die "cannot create extraction directory (existing installation unchanged)"
-if ! tar -xzf "$STAGE_DIR/$asset" -C "$STAGE_DIR/unpack"; then
+if ! tar -xzf "$STAGE_DIR/$asset" -C "$STAGE_DIR/unpack" "$member"; then
   die "failed to extract $asset (existing installation unchanged)"
 fi
 extracted="$STAGE_DIR/unpack/xmochi"
-if [ ! -f "$extracted" ] || [ -L "$extracted" ]; then
+if [ -L "$extracted" ] || [ ! -f "$extracted" ]; then
   die "archive $asset does not contain a regular xmochi executable (existing installation unchanged)"
 fi
 if ! bin_hash=$(sha256_file "$extracted"); then
@@ -151,7 +178,10 @@ if [ ! -d "$INSTALL_DIR" ]; then
   die "install path is not a directory: $INSTALL_DIR"
 fi
 target="$INSTALL_DIR/xmochi"
-if [ -d "$target" ] && [ ! -L "$target" ]; then
+if [ -L "$target" ]; then
+  die "install target is a symlink: $target (existing installation unchanged)"
+fi
+if [ -d "$target" ]; then
   die "install target is a directory: $target"
 fi
 TMP_BIN=$(mktemp "$INSTALL_DIR/.xmochi-install.XXXXXX") || die "cannot create temporary file in $INSTALL_DIR (existing installation unchanged)"
@@ -173,9 +203,19 @@ fi
 TMP_BIN=""
 
 printf 'installed xmochi to %s\nsha256: %s\n' "$target" "$want"
+in_path=false
+trimmed_dir="${INSTALL_DIR%/}"
 case ":${PATH:-}:" in
-  *":$INSTALL_DIR:"*) ;;
-  *)
-    printf "xmochi installed to %s, which is not in PATH.\nAdd it to PATH with:\n  export PATH=\"%s:\$PATH\"\n" "$target" "$INSTALL_DIR" >&2
-    ;;
+  *":$INSTALL_DIR:"*|*":$trimmed_dir:"*) in_path=true ;;
 esac
+if [ "$in_path" = true ]; then
+  printf 'Verify the installation with: xmochi version\n'
+else
+  printf 'xmochi is installed at %s; %s is not in PATH.\n' "$target" "$INSTALL_DIR" >&2
+  printf 'Use it in this shell:\n' >&2
+  printf "  export PATH=\"%s:\$PATH\"\n" "$INSTALL_DIR" >&2
+  printf '  xmochi version\n' >&2
+  printf 'To make it permanent, add this line to your shell profile (for example ~/.zshrc or ~/.bashrc):\n' >&2
+  printf "  export PATH=\"%s:\$PATH\"\n" "$INSTALL_DIR" >&2
+  printf 'Then open a new terminal and run: xmochi version\n' >&2
+fi

@@ -43,7 +43,7 @@ func setupR4Checks(t *testing.T, h *harness, specs []r4CheckSpec) map[string]str
 	for _, sp := range specs {
 		logPath := filepath.Join(logDir, sp.ID+".log")
 		logs[sp.ID] = logPath
-		argv := append([]string{"tools/refund-check", "--json", "--log", logPath}, sp.Extra...)
+		argv := append([]string{refundCheckRel(), "--json", "--log", logPath}, sp.Extra...)
 		chk := map[string]any{}
 		for k, v := range baseCheck {
 			chk[k] = v

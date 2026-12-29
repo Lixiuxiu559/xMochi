@@ -103,7 +103,7 @@ func AutoCheckEligible(currentVersion string, args []string, interactive bool, g
 func readCheckCache(cacheDir string) (time.Time, string, bool) {
 	path := filepath.Join(cacheDir, updateCheckCacheFile)
 	fi, err := os.Lstat(path)
-	if err != nil || !fi.Mode().IsRegular() || fi.Mode()&os.ModeSymlink != 0 {
+	if err != nil || !fi.Mode().IsRegular() || isReparseOrSymlink(fi) {
 		return time.Time{}, "", false
 	}
 	f, err := os.Open(path)
@@ -142,8 +142,16 @@ func writeCheckCache(cacheDir string, now time.Time, latest string) error {
 		return err
 	}
 	fi, err := os.Lstat(cacheDir)
-	if err != nil || !fi.IsDir() || fi.Mode()&os.ModeSymlink != 0 {
+	if err != nil || !fi.IsDir() || isReparseOrSymlink(fi) {
 		return fmt.Errorf("invalid cache directory")
+	}
+	target := filepath.Join(cacheDir, updateCheckCacheFile)
+	if fi, err := os.Lstat(target); err == nil {
+		if isReparseOrSymlink(fi) || !fi.Mode().IsRegular() {
+			return fmt.Errorf("invalid cache target")
+		}
+	} else if !os.IsNotExist(err) {
+		return err
 	}
 	data, err := json.Marshal(updateCheckCache{
 		Schema:        cacheSchemaVersion,
@@ -176,7 +184,7 @@ func writeCheckCache(cacheDir string, now time.Time, latest string) error {
 		_ = os.Remove(path)
 		return err
 	}
-	if err := os.Rename(path, filepath.Join(cacheDir, updateCheckCacheFile)); err != nil {
+	if err := renameReplace(path, target); err != nil {
 		_ = os.Remove(path)
 		return err
 	}
