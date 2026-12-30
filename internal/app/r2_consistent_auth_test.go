@@ -7,6 +7,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync"
 	"testing"
@@ -24,16 +25,132 @@ type authConsistencyFixture struct {
 	gate, started, wrapperLog string
 }
 
+var gofmtWrapperCache struct {
+	once    sync.Once
+	data    []byte
+	exeName string
+	err     error
+}
+
+// buildGofmtWrapper compiles one tiny cross-platform test wrapper executable
+// that logs invocations, implements the gate/started barrier files, and
+// forwards arguments/stdout/exit to the real gofmt binary. It is built with an
+// absolute Go path (GOROOT) and the resolved real gofmt path so it does not
+// depend on the test-modified PATH and works on Windows where shell scripts
+// are not directly executable.
+func buildGofmtWrapper() ([]byte, string, error) {
+	gofmtWrapperCache.once.Do(func() {
+		realGofmt, err := exec.LookPath("gofmt")
+		if err != nil {
+			gofmtWrapperCache.err = err
+			return
+		}
+		realGofmt, err = filepath.Abs(realGofmt)
+		if err != nil {
+			gofmtWrapperCache.err = err
+			return
+		}
+		exeSuffix := ""
+		if runtime.GOOS == "windows" {
+			exeSuffix = ".exe"
+		}
+		goBin := filepath.Join(runtime.GOROOT(), "bin", "go"+exeSuffix)
+		if _, serr := os.Stat(goBin); serr != nil {
+			var lerr error
+			goBin, lerr = exec.LookPath("go")
+			if lerr != nil {
+				gofmtWrapperCache.err = lerr
+				return
+			}
+			goBin, err = filepath.Abs(goBin)
+			if err != nil {
+				gofmtWrapperCache.err = err
+				return
+			}
+		}
+		buildDir, err := os.MkdirTemp("", "xmochi-gofmt-wrapper-")
+		if err != nil {
+			gofmtWrapperCache.err = err
+			return
+		}
+		defer os.RemoveAll(buildDir)
+		srcPath := filepath.Join(buildDir, "main.go")
+		src := fmt.Sprintf(`package main
+
+import (
+	"fmt"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strings"
+	"time"
+)
+
+const realGofmt = %q
+
+func main() {
+	exe, err := os.Executable()
+	if err != nil {
+		os.Exit(127)
+	}
+	base := filepath.Dir(filepath.Dir(exe))
+	logPath := filepath.Join(base, "gofmt-wrapper.log")
+	gate := filepath.Join(base, "gate")
+	started := filepath.Join(base, "started")
+	if f, err := os.OpenFile(logPath, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0600); err == nil {
+		fmt.Fprintln(f, strings.Join(os.Args[1:], " "))
+		_ = f.Close()
+	}
+	if _, err := os.Stat(gate); err == nil {
+		_ = os.WriteFile(started, []byte("1"), 0600)
+		for i := 0; i < 3000; i++ {
+			if _, err := os.Stat(gate); os.IsNotExist(err) {
+				break
+			}
+			time.Sleep(10 * time.Millisecond)
+		}
+	}
+	cmd := exec.Command(realGofmt, os.Args[1:]...)
+	cmd.Stdin = os.Stdin
+	cmd.Stdout = os.Stdout
+	cmd.Stderr = os.Stderr
+	if err := cmd.Run(); err != nil {
+		if ee, ok := err.(*exec.ExitError); ok {
+			os.Exit(ee.ExitCode())
+		}
+		fmt.Fprintln(os.Stderr, err)
+		os.Exit(127)
+	}
+}
+`, realGofmt)
+		if err := os.WriteFile(srcPath, []byte(src), 0o600); err != nil {
+			gofmtWrapperCache.err = err
+			return
+		}
+		outExe := filepath.Join(buildDir, "gofmt"+exeSuffix)
+		cmd := exec.Command(goBin, "build", "-o", outExe, srcPath)
+		cmd.Env = append(os.Environ(), "GOTOOLCHAIN=local")
+		if out, berr := cmd.CombinedOutput(); berr != nil {
+			gofmtWrapperCache.err = fmt.Errorf("build gofmt wrapper: %v: %s", berr, out)
+			return
+		}
+		data, rerr := os.ReadFile(outExe)
+		if rerr != nil {
+			gofmtWrapperCache.err = rerr
+			return
+		}
+		gofmtWrapperCache.data = data
+		gofmtWrapperCache.exeName = "gofmt" + exeSuffix
+	})
+	return gofmtWrapperCache.data, gofmtWrapperCache.exeName, gofmtWrapperCache.err
+}
+
 func newAuthConsistencyFixture(t *testing.T, filesA int) *authConsistencyFixture {
 	t.Helper()
 	needGofmtInternal(t)
-	realGofmt, err := exec.LookPath("gofmt")
-	if err != nil {
-		t.Fatal(err)
-	}
-	realGofmt, err = filepath.Abs(realGofmt)
-	if err != nil {
-		t.Fatal(err)
+	wrapperData, wrapperExe, werr := buildGofmtWrapper()
+	if werr != nil {
+		t.Fatalf("build cross-platform gofmt wrapper: %v", werr)
 	}
 	base, err := filepath.EvalSymlinks(t.TempDir())
 	if err != nil {
@@ -60,17 +177,17 @@ func newAuthConsistencyFixture(t *testing.T, filesA int) *authConsistencyFixture
 		started:    filepath.Join(base, "started"),
 		wrapperLog: filepath.Join(base, "gofmt-wrapper.log"),
 	}
-	wrapper := "#!/bin/sh\n" +
-		"printf '%s\\n' \"$*\" >> " + shellSingleQuote(fix.wrapperLog) + "\n" +
-		"if [ -f " + shellSingleQuote(fix.gate) + " ]; then\n" +
-		"  : > " + shellSingleQuote(fix.started) + "\n" +
-		"  i=0\n" +
-		"  while [ -f " + shellSingleQuote(fix.gate) + " ] && [ \"$i\" -lt 3000 ]; do sleep 0.01; i=$((i+1)); done\n" +
-		"fi\n" +
-		"exec " + shellSingleQuote(realGofmt) + " \"$@\"\n"
-	writeTestFile(t, filepath.Join(bin, "gofmt"), wrapper, 0o755)
-	oldPath := os.Getenv("PATH")
-	t.Setenv("PATH", bin+":"+oldPath)
+	if err := os.MkdirAll(bin, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	wrapperPath := filepath.Join(bin, wrapperExe)
+	if err := os.WriteFile(wrapperPath, wrapperData, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(wrapperPath, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", bin+string(os.PathListSeparator)+os.Getenv("PATH"))
 	realRootA, err := filepath.EvalSymlinks(rootA)
 	if err != nil {
 		t.Fatal(err)

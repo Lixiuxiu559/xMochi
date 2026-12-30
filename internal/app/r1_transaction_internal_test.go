@@ -323,7 +323,13 @@ func TestInteractiveCommitPostWriteRollbackAndCrashRecovery(t *testing.T) {
 	writeTestFile(t, filepath.Join(jroot, "pom.xml"), `<project></project>`, 0o644)
 	writeTestFile(t, filepath.Join(jroot, "src", "main", "java", "A.java"), "class A {}", 0o644)
 	oldCfg := []byte("{\n  \"schema\": 1,\n  \"project\": \"java\",\n  \"target\": null,\n  \"modules\": [],\n  \"checks\": []\n}\n")
-	writeTestFile(t, filepath.Join(jroot, ".xmochi", "project.json"), string(oldCfg), 0o640)
+	cfgPath2 := filepath.Join(jroot, ".xmochi", "project.json")
+	writeTestFile(t, cfgPath2, string(oldCfg), 0o640)
+	origCfgFi, origCfgErr := os.Stat(cfgPath2)
+	if origCfgErr != nil {
+		t.Fatal(origCfgErr)
+	}
+	origCfgMode := origCfgFi.Mode().Perm()
 	realJRoot, _ := filepath.EvalSymlinks(jroot)
 	ja := New(&adapter.Env{Cwd: realJRoot, StateDir: filepath.Join(base, "jstate"), CacheDir: filepath.Join(base, "jcache"), Clock: time.Now})
 	initInteractiveAfterWriteHook = func(rel string) error {
@@ -341,9 +347,9 @@ func TestInteractiveCommitPostWriteRollbackAndCrashRecovery(t *testing.T) {
 	if err != nil || string(gotCfg) != string(oldCfg) {
 		t.Fatalf("config bytes not restored: %q %v", gotCfg, err)
 	}
-	fi, err := os.Stat(filepath.Join(jroot, ".xmochi", "project.json"))
-	if err != nil || fi.Mode().Perm() != 0o640 {
-		t.Fatalf("config mode not restored: %v %v", fi.Mode().Perm(), err)
+	fi, err := os.Stat(cfgPath2)
+	if err != nil || fi.Mode().Perm() != origCfgMode {
+		t.Fatalf("config mode not restored: got=%v want=%04o err=%v", fi.Mode().Perm(), origCfgMode, err)
 	}
 	initInteractiveAfterWriteHook = nil
 
@@ -748,7 +754,15 @@ func TestInteractiveConfirmModeDriftPlanMismatch(t *testing.T) {
 	needGofmtInternal(t)
 	root, a, _ := newGoFormatTestAppInternal(t)
 	mainGo := filepath.Join(root, "main.go")
-	rd := &mutateOnRead{data: []byte("y\n"), fn: func() { _ = os.Chmod(mainGo, 0o755) }}
+	rd := &mutateOnRead{data: []byte("y\n"), fn: func() {
+		if runtime.GOOS == "windows" {
+			// Windows chmod does not expose POSIX mode drift; alter the static
+			// snapshot content instead while keeping the same plan_mismatch contract.
+			writeTestFile(t, mainGo, "package main\n\nfunc main() {}\n// drifted during confirm\n", 0o644)
+		} else {
+			_ = os.Chmod(mainGo, 0o755)
+		}
+	}}
 	var out bytes.Buffer
 	code := a.RunInitInteractive(InitRequest{}, rd, &out)
 	if code != 2 || !strings.Contains(out.String(), "plan_mismatch") {

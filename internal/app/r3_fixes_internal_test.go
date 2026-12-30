@@ -130,6 +130,42 @@ func TestR4RootRelativeSnapshotValidationAndPlatformSemantics(t *testing.T) {
 	if code, _ := verifyArgv0SnapshotForOS("darwin", snap, &resolvedCheck{Argv: []string{"./../escape.sh"}}); code != "untrusted_command" {
 		t.Fatalf("escaping relative entry should reject: %s", code)
 	}
+	// Windows staged Git index modules may be 100644 for runnable Windows
+	// extensions (100755 remains accepted); POSIX keeps strict 100755.
+	winModes := &core.Snapshot{Files: map[string]*core.SnapshotFile{
+		"tools/tool.exe": {Path: "tools/tool.exe", Mode: "100644", Digest: digest},
+		"tools/tool.cmd": {Path: "tools/tool.cmd", Mode: "100644", Digest: digest},
+		"tools/run.sh":   {Path: "tools/run.sh", Mode: "100644", Digest: digest},
+	}, Unsafe: map[string]string{}}
+	if code, msg := verifyArgv0SnapshotForOS("windows", winModes, &resolvedCheck{Argv: []string{"./tools/tool.exe"}}); code != "" {
+		t.Fatalf("Windows staged 100644 .exe entry must be accepted: %s %s", code, msg)
+	}
+	if code, msg := verifyArgv0SnapshotForOS("windows", winModes, &resolvedCheck{Argv: []string{"./tools/tool.cmd"}}); code != "" {
+		t.Fatalf("Windows staged 100644 .cmd entry must be accepted: %s %s", code, msg)
+	}
+	if code, _ := verifyArgv0SnapshotForOS("windows", winModes, &resolvedCheck{Argv: []string{"./tools/run.sh"}}); code != "untrusted_command" {
+		t.Fatalf("Windows 100644 non-runnable extension must reject: %s", code)
+	}
+	if code, _ := verifyArgv0SnapshotForOS("darwin", winModes, &resolvedCheck{Argv: []string{"./tools/tool.exe"}}); code != "untrusted_command" {
+		t.Fatalf("POSIX staged 100644 entry must stay rejected: %s", code)
+	}
+	bindSnap := &core.Snapshot{Files: map[string]*core.SnapshotFile{
+		"tools/tool.exe": {Path: "tools/tool.exe", Mode: "100644", Digest: digest},
+		"tools/tool.cmd": {Path: "tools/tool.cmd", Mode: "100644", Digest: digest},
+		"tools/run.sh":   {Path: "tools/run.sh", Mode: "100644", Digest: digest},
+	}, Unsafe: map[string]string{}}
+	if code, msg := verifyInputBindingSnapshotForOS("windows", bindSnap, map[string]string{"tools/tool.exe": "100755:" + digest, "tools/tool.cmd": "100755:" + digest}); code != "" {
+		t.Fatalf("Windows 100644 snapshot must match 100755 InputBinding for .exe/.cmd: %s %s", code, msg)
+	}
+	if code, _ := verifyInputBindingSnapshotForOS("darwin", bindSnap, map[string]string{"tools/tool.exe": "100755:" + digest}); code != "untrusted_command" {
+		t.Fatalf("POSIX 100644 snapshot must not match 100755 binding: %s", code)
+	}
+	if code, _ := verifyInputBindingSnapshotForOS("windows", bindSnap, map[string]string{"tools/run.sh": "100755:" + digest}); code != "untrusted_command" {
+		t.Fatalf("Windows non-runnable extension mode mismatch must reject: %s", code)
+	}
+	if code, _ := verifyInputBindingSnapshotForOS("windows", bindSnap, map[string]string{"tools/tool.exe": "100755:" + strings.Repeat("d", 64)}); code != "untrusted_command" {
+		t.Fatalf("Windows InputBinding digest mismatch must reject: %s", code)
+	}
 	if !snapshotToolIdentityExecutableAllowed("windows", 0o666) || !snapshotToolIdentityExecutableAllowed("windows", 0o444) ||
 		snapshotToolIdentityExecutableAllowed("darwin", 0o644) || !snapshotToolIdentityExecutableAllowed("darwin", 0o755) {
 		t.Fatal("platform executable identity semantics wrong")
@@ -291,13 +327,12 @@ func TestR4TTYRecoveryConsentBindsShownJournal(t *testing.T) {
 	root, a, env, cfgBefore, journalBefore := makeCrash(t)
 	journalPath := filepath.Join(env.StateDir, initJournalRel)
 	replacement := append([]byte{}, journalBefore...)
-	replacement = bytes.Replace(replacement, []byte("\"root\": \""), []byte("\"root\": \"/tmp/replaced-root-"), 1)
-	// Ensure the replacement is still valid JSON and differs.
+	// Ensure the replacement is valid on every platform (filepath.IsAbs) and differs.
 	var doc map[string]any
 	if err := json.Unmarshal(replacement, &doc); err != nil {
 		t.Fatalf("replacement journal JSON invalid: %v", err)
 	}
-	doc["root"] = "/tmp/replaced-root"
+	doc["root"] = filepath.Join(t.TempDir(), "replaced-root")
 	doc["configNewData"] = base64.StdEncoding.EncodeToString([]byte("{\"schema\":1,\"project\":\"replaced\"}\n"))
 	replacement, _ = json.MarshalIndent(doc, "", "  ")
 	replacement = append(replacement, '\n')
@@ -337,7 +372,8 @@ func TestR4TTYRecoveryConsentBindsShownJournal(t *testing.T) {
 	journalPath4 := filepath.Join(env4.StateDir, initJournalRel)
 	rd4 := &mutateRead{data: []byte("y\n"), fn: func() {
 		_ = os.MkdirAll(env4.StateDir, 0o700)
-		writeTestFile(t, journalPath4, `{"schema":1,"root":"`+root4+`","configRel":".xmochi/project.json","stateFiles":[]}`+"\n", 0o600)
+		j4, _ := json.MarshalIndent(map[string]any{"schema": 1, "root": root4, "configRel": ".xmochi/project.json", "stateFiles": []any{}}, "", "  ")
+		writeTestFile(t, journalPath4, string(j4)+"\n", 0o600)
 	}}
 	out.Reset()
 	if code := a4.RunInitInteractive(InitRequest{}, rd4, &out); code != 2 || !strings.Contains(out.String(), "锁内检测到待恢复") {

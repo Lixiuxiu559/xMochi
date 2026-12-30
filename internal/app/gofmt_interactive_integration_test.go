@@ -65,8 +65,9 @@ func TestInteractiveGoFormatFlowAndReuse(t *testing.T) {
 	if code != 0 {
 		t.Fatalf("interactive init failed code=%d out=%s", code, out.String())
 	}
+	display := filepath.ToSlash(out.String())
 	for _, want := range []string{"gofmt -l", `["gofmt","-l"]`, "gofmt@1", "root-gofmt", ".xmochi/project.json", "trust.json", "registry", "Go 格式检查", "不会自动安装", "不代表测试通过或覆盖率"} {
-		if !strings.Contains(out.String(), want) {
+		if !strings.Contains(display, want) {
 			t.Fatalf("init display missing %q:\n%s", want, out.String())
 		}
 	}

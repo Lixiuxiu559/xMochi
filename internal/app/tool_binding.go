@@ -227,6 +227,10 @@ func workspaceRelativeEntry(argv0 string) (string, bool) {
 // verifyInputBindingSnapshot verifies a trusted binding against the exact
 // captured snapshot that will be materialized, never the live workspace.
 func verifyInputBindingSnapshot(snap *core.Snapshot, binding map[string]string) (string, string) {
+	return verifyInputBindingSnapshotForOS(runtime.GOOS, snap, binding)
+}
+
+func verifyInputBindingSnapshotForOS(goos string, snap *core.Snapshot, binding map[string]string) (string, string) {
 	if len(binding) == 0 {
 		return "", ""
 	}
@@ -250,7 +254,7 @@ func verifyInputBindingSnapshot(snap *core.Snapshot, binding map[string]string) 
 		if f == nil {
 			return "untrusted_command", "受信输入文件在实际快照中缺失: " + rel + "；请核对文件后重新运行 xmochi init 审阅授权"
 		}
-		if f.Mode != wantMode || f.Digest != wantDigest {
+		if !snapshotBindingModeMatches(goos, rel, f.Mode, wantMode) || f.Digest != wantDigest {
 			return "untrusted_command", "受信输入文件在快照中的内容或执行模式与授权记录不一致: " + rel + "；请核对文件后重新运行 xmochi init 审阅授权"
 		}
 	}
@@ -284,7 +288,7 @@ func verifyArgv0SnapshotForOS(goos string, snap *core.Snapshot, rc *resolvedChec
 	if f == nil {
 		return "untrusted_command", "相对入口脚本在实际快照中缺失: " + clean + "；请核对文件后重新运行 xmochi init 审阅授权"
 	}
-	if f.Mode != "100755" {
+	if !snapshotEntryModeExecutable(goos, clean, f.Mode) {
 		return "untrusted_command", "相对入口脚本在快照中不可执行（mode=" + f.Mode + "）: " + clean + "；请修正权限后重新运行 xmochi init 审阅授权"
 	}
 	if rc.ToolIdentity != nil {
