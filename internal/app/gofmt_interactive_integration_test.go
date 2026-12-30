@@ -636,16 +636,29 @@ func TestOldInitPreviewApplyContractAndActionableHints(t *testing.T) {
 	root, a, env := newGoFormatTestApp(t)
 	writeFile(t, filepath.Join(root, "go.mod"), "module example.com/old\n\ngo 1.24\n", 0o644)
 	writeFile(t, filepath.Join(root, "main.go"), "package main\n\nfunc main() {}\n", 0o644)
+	const baselineLegacyDigest = "ebaa26d88e9f9906d969dfc41dd9785d887ef035c053b255a7410408646a08fc"
 	preview := a.RunInit(app.InitRequest{ProjectSet: true, ProjectID: "demo"})
-	if preview.Exit != 0 || preview.PlanDigest == nil || preview.Applied || len(preview.Gaps) != 0 {
-		t.Fatalf("non-interactive preview changed for new Go project: %+v", preview)
+	if preview.Exit != 0 || preview.PlanDigest == nil || *preview.PlanDigest != baselineLegacyDigest || preview.Applied || len(preview.Gaps) != 1 || preview.Gaps[0].Action != "missing_entry" {
+		t.Fatalf("non-interactive preview must stay v0.3.0 root-tests plan: %+v", preview)
+	}
+	foundLegacyCheck := false
+	for _, c := range preview.Changes {
+		if c.ID == "root-tests" && c.Action == "add" {
+			foundLegacyCheck = true
+		}
+		if c.ID == "root-gofmt" {
+			t.Fatalf("legacy non-interactive preview must not generate root-gofmt: %+v", preview.Changes)
+		}
+	}
+	if !foundLegacyCheck {
+		t.Fatalf("legacy preview missing root-tests template change: %+v", preview.Changes)
 	}
 	if _, err := os.Stat(filepath.Join(root, ".xmochi")); !os.IsNotExist(err) {
 		t.Fatal("preview must not write config")
 	}
 	applied := a.RunInit(app.InitRequest{ApplyDigest: *preview.PlanDigest, ProjectSet: true, ProjectID: "demo"})
-	if applied.Exit != 0 || !applied.Applied || applied.Status != "pass" {
-		t.Fatalf("apply gofmt config failed: %+v", applied)
+	if applied.Exit != 2 || !applied.Applied || applied.Status != "incomplete" || len(applied.Reasons) == 0 || applied.Reasons[0] != "missing_entry" {
+		t.Fatalf("legacy apply must keep v0.3.0 missing_entry/exit2 behavior: %+v", applied)
 	}
 	if _, err := os.Stat(filepath.Join(env.StateDir, "trust.json")); !os.IsNotExist(err) {
 		t.Fatal("--apply must not write trust")
@@ -653,23 +666,33 @@ func TestOldInitPreviewApplyContractAndActionableHints(t *testing.T) {
 	if _, err := os.Stat(filepath.Join(env.StateDir, "registry")); !os.IsNotExist(err) {
 		t.Fatal("--apply must not write registry")
 	}
-	out := a.RunCheck(app.CheckRequest{Mode: "full"})
-	if out.Exit != 2 || out.Items[0].Reason == nil || *out.Items[0].Reason != "untrusted_command" {
-		t.Fatalf("check after noninteractive apply should require trust: %+v", out.Items)
+	cfgRaw, err := os.ReadFile(filepath.Join(root, ".xmochi", "project.json"))
+	if err != nil {
+		t.Fatal(err)
 	}
-	next := out.Items[0].Next
-	if !strings.Contains(next, filepath.Join(env.StateDir, "trust.json")) || !strings.Contains(next, `["gofmt","-l"]`) ||
-		!strings.Contains(next, `["."]`) || !strings.Contains(next, "xmochi init") {
-		t.Fatalf("untrusted_command next is not actionable: %q", next)
+	cfg, xe := adapter.ParseConfig(cfgRaw)
+	if xe != nil || len(cfg.Checks) != 1 || cfg.Checks[0].ID != "root-tests" || cfg.Checks[0].Argv != nil || cfg.Checks[0].Report != nil || !cfg.Checks[0].Tests {
+		t.Fatalf("legacy Go config must remain root-tests placeholder: %v %+v", xe, cfg)
+	}
+	out := a.RunCheck(app.CheckRequest{Mode: "full"})
+	if out.Exit != 2 || out.Items[0].Reason == nil || *out.Items[0].Reason != "missing_entry" {
+		t.Fatalf("check after legacy apply should report missing_entry: %+v", out.Items)
+	}
+	switch next := out.Items[0].Next; {
+	case !strings.Contains(next, "argv/report") || !strings.Contains(next, "xmochi init"):
+		t.Fatalf("missing_entry next not actionable: %q", next)
 	}
 
-	// Old template missing_entry next must be actionable too.
+	// Old Java template missing_entry next must be actionable too.
 	javaRoot := filepath.Join(canon(t, t.TempDir()), "java")
 	writeFile(t, filepath.Join(javaRoot, "pom.xml"), `<project></project>`, 0o644)
 	writeFile(t, filepath.Join(javaRoot, "src", "main", "java", "A.java"), "class A {}", 0o644)
 	javaBase := canon(t, t.TempDir())
 	ja := app.New(&adapter.Env{Cwd: javaRoot, StateDir: filepath.Join(javaBase, "state"), CacheDir: filepath.Join(javaBase, "cache"), Clock: time.Now})
 	jp := ja.RunInit(app.InitRequest{ProjectSet: true, ProjectID: "java"})
+	if jp.PlanDigest == nil {
+		t.Fatalf("java preview failed: %+v", jp)
+	}
 	jaOut := ja.RunInit(app.InitRequest{ApplyDigest: *jp.PlanDigest, ProjectSet: true, ProjectID: "java"})
 	if jaOut.Exit != 2 {
 		t.Fatalf("java template should remain incomplete: %+v", jaOut)
@@ -762,25 +785,22 @@ func strconvItoa3(i int) string {
 	return s[len(s)-3:]
 }
 
-func TestInteractiveReEnablesDisabledRegistry(t *testing.T) {
+func TestInteractiveDisabledRegistryPreservedNoReenable(t *testing.T) {
 	h := newHarness(t)
 	regPath := filepath.Join(h.state, "registry", "demo", "approved-local-runner.json")
 	rewriteHarnessReg(t, h, func(m map[string]any) { m["enabled"] = false })
+	before, _ := os.ReadFile(regPath)
 	logBefore := h.logLines()
 	var out bytes.Buffer
 	code := app.New(h.env).RunInitInteractive(app.InitRequest{}, strings.NewReader("y\n"), &out)
-	if code != 0 {
-		t.Fatalf("re-enable registry failed: code=%d out=%s", code, out.String())
+	if code != 2 || !strings.Contains(out.String(), "registration_disabled") {
+		t.Fatalf("disabled registry must refuse automatic reenable: code=%d out=%s", code, out.String())
 	}
 	if h.logLines() != logBefore {
-		t.Fatal("re-enabling registry must not execute probe/check")
+		t.Fatal("disabled registry refusal must not execute probe/check")
 	}
-	regRaw, err := os.ReadFile(regPath)
-	if err != nil {
-		t.Fatal(err)
-	}
-	reg, xe := adapter.ParseRegistration(regRaw)
-	if xe != nil || !reg.Enabled || reg.Generation != 2 {
-		t.Fatalf("disabled registry re-enable wrong: xe=%v reg=%+v", xe, reg)
+	after, _ := os.ReadFile(regPath)
+	if string(after) != string(before) {
+		t.Fatalf("disabled registry bytes changed: before=%s after=%s", before, after)
 	}
 }

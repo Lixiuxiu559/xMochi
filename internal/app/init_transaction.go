@@ -1,0 +1,552 @@
+package app
+
+import (
+	"encoding/json"
+	"fmt"
+	"os"
+	"path"
+	"path/filepath"
+	"reflect"
+	"strings"
+
+	"github.com/Lixiuxiu559/xMochi/internal/core"
+)
+
+const initJournalRel = "init-transaction.json"
+
+type initJournalStateFile struct {
+	Rel     string `json:"rel"`
+	Existed bool   `json:"existed"`
+	Mode    uint32 `json:"mode,omitempty"`
+	Data    []byte `json:"data,omitempty"`
+}
+
+type initJournal struct {
+	Schema        int                    `json:"schema"`
+	Root          string                 `json:"root"`
+	ConfigRel     string                 `json:"configRel"`
+	ConfigExisted bool                   `json:"configExisted"`
+	ConfigMode    uint32                 `json:"configMode,omitempty"`
+	ConfigData    []byte                 `json:"configData,omitempty"`
+	StateFiles    []initJournalStateFile `json:"stateFiles"`
+}
+
+func parseInitJournal(raw []byte) (*initJournal, *core.Error) {
+	var j initJournal
+	if err := json.Unmarshal(raw, &j); err != nil {
+		return nil, core.NewError("state_error", "初始化事务日志无法解析: "+err.Error())
+	}
+	if j.Schema != 1 || j.Root == "" || !filepath.IsAbs(j.Root) || j.ConfigRel == "" || !safeRelPath(j.ConfigRel) {
+		return nil, core.NewError("state_error", "初始化事务日志字段无效")
+	}
+	for _, sf := range j.StateFiles {
+		if sf.Rel == "" || sf.Rel == initJournalRel || !safeRelPath(sf.Rel) {
+			return nil, core.NewError("state_error", "初始化事务日志状态路径无效")
+		}
+	}
+	return &j, nil
+}
+
+func (a *App) stateRootLockName() string {
+	p := filepath.Clean(a.b.StatePath())
+	if real, err := filepath.EvalSymlinks(p); err == nil {
+		p = real
+	}
+	return "state-" + core.DigestBytes([]byte(p))[:24]
+}
+
+func (a *App) acquireStateSessionLock() (func(), *core.Error) {
+	unlock, err := a.b.AcquireLock(a.stateRootLockName())
+	if err != nil {
+		return nil, core.NewError(errCode(err), "无法获取共享状态根锁："+err.Error())
+	}
+	return unlock, nil
+}
+
+// recoverPendingInitTransaction rolls back an interrupted interactive init
+// journal before a reader uses trust/registry/config state.
+func (a *App) recoverPendingInitTransaction() *core.Error {
+	raw, present, err := a.b.ReadStateFileRaw(initJournalRel)
+	if err != nil {
+		return core.NewError(errCode(err), "读取初始化事务日志失败："+err.Error())
+	}
+	if !present {
+		return nil
+	}
+	_ = raw
+	unlock, lerr := a.acquireStateSessionLock()
+	if lerr != nil {
+		return core.NewError("state_busy", "初始化事务恢复无法获取共享状态根锁："+lerr.Message+"；拒绝在可能未完成的授权状态下继续")
+	}
+	defer unlock()
+	return a.recoverPendingInitTransactionLocked()
+}
+
+func (a *App) recoverPendingInitTransactionLocked() *core.Error {
+	raw, present, err := a.b.ReadStateFileRaw(initJournalRel)
+	if err != nil {
+		return core.NewError(errCode(err), "读取初始化事务日志失败："+err.Error())
+	}
+	if !present {
+		return nil
+	}
+	j, xe := parseInitJournal(raw)
+	if xe != nil {
+		return xe
+	}
+	if xe := a.rollbackInitJournal(j); xe != nil {
+		return xe
+	}
+	return nil
+}
+
+func (a *App) removeEmptyStateParents(rel string) {
+	dir := path.Dir(rel)
+	if dir == "." || dir == "/" || dir == "" {
+		return
+	}
+	stateRoot := filepath.Clean(a.b.StatePath())
+	if real, err := filepath.EvalSymlinks(stateRoot); err == nil {
+		stateRoot = real
+	}
+	full := filepath.Join(stateRoot, filepath.FromSlash(dir))
+	var dirs []string
+	for cur := full; ; {
+		if filepath.Clean(cur) == stateRoot || cur == filepath.Dir(cur) || cur == "." || cur == string(filepath.Separator) {
+			break
+		}
+		dirs = append(dirs, cur)
+		cur = filepath.Dir(cur)
+	}
+	a.b.RemoveEmptyDirs(dirs)
+}
+
+func (a *App) rollbackInitJournal(j *initJournal) *core.Error {
+	var errs []string
+	for i := len(j.StateFiles) - 1; i >= 0; i-- {
+		sf := j.StateFiles[i]
+		if sf.Existed {
+			perm := os.FileMode(sf.Mode).Perm()
+			if perm == 0 {
+				perm = 0o600
+			}
+			if _, _, err := a.b.WriteStateFileStatus(sf.Rel, sf.Data, perm); err != nil {
+				errs = append(errs, sf.Rel+": "+err.Error())
+			}
+		} else {
+			if err := a.b.RemoveStateFile(sf.Rel); err != nil {
+				errs = append(errs, sf.Rel+": "+err.Error())
+			} else {
+				a.removeEmptyStateParents(sf.Rel)
+			}
+		}
+	}
+	if j.ConfigExisted {
+		perm := os.FileMode(j.ConfigMode).Perm()
+		if perm == 0 {
+			perm = 0o644
+		}
+		if _, _, err := a.b.WriteProjectFileStatus(j.Root, j.ConfigRel, j.ConfigData, perm); err != nil {
+			errs = append(errs, j.ConfigRel+": "+err.Error())
+		}
+	} else {
+		if err := a.b.RemoveWorkspaceFile(j.Root, j.ConfigRel); err != nil {
+			errs = append(errs, j.ConfigRel+": "+err.Error())
+		} else {
+			a.b.RemoveEmptyDirs([]string{filepath.Join(j.Root, filepath.Dir(filepath.FromSlash(j.ConfigRel)))})
+		}
+	}
+	if len(errs) > 0 {
+		return core.NewError("rollback_failed", "初始化事务回滚失败（事务日志保留于状态目录 "+initJournalRel+" 以便恢复）："+strings.Join(errs, "; "))
+	}
+	if err := a.b.RemoveStateFile(initJournalRel); err != nil {
+		return core.NewError("rollback_failed", "回滚完成但清理初始化事务日志失败（"+initJournalRel+"）："+err.Error())
+	}
+	return nil
+}
+
+type appliedInitWrite struct {
+	isConfig bool
+	rel      string
+	existed  bool
+	mode     os.FileMode
+	data     []byte
+	created  []string
+}
+
+func (a *App) rollbackAppliedInitWrites(root string, undos []appliedInitWrite) error {
+	var errs []string
+	for i := len(undos) - 1; i >= 0; i-- {
+		u := undos[i]
+		if u.isConfig {
+			if u.existed {
+				perm := u.mode.Perm()
+				if perm == 0 {
+					perm = 0o644
+				}
+				if _, _, err := a.b.WriteProjectFileStatus(root, u.rel, u.data, perm); err != nil {
+					errs = append(errs, u.rel+": "+err.Error())
+				}
+			} else {
+				if err := a.b.RemoveWorkspaceFile(root, u.rel); err != nil {
+					errs = append(errs, u.rel+": "+err.Error())
+				} else {
+					a.b.RemoveEmptyDirs(u.created)
+				}
+			}
+		} else {
+			if u.existed {
+				perm := u.mode.Perm()
+				if perm == 0 {
+					perm = 0o600
+				}
+				if _, _, err := a.b.WriteStateFileStatus(u.rel, u.data, perm); err != nil {
+					errs = append(errs, u.rel+": "+err.Error())
+				}
+			} else {
+				if err := a.b.RemoveStateFile(u.rel); err != nil {
+					errs = append(errs, u.rel+": "+err.Error())
+				} else {
+					a.removeEmptyStateParents(u.rel)
+				}
+			}
+		}
+	}
+	if len(errs) > 0 {
+		return fmt.Errorf("%s", strings.Join(errs, "; "))
+	}
+	return nil
+}
+
+func (a *App) verifyReviewedStateUnchanged(st *interactiveInitState) *core.Error {
+	cfg, cfgRaw, cfgPres, cfgErr := a.b.ReadConfig(st.root)
+	if cfgErr != nil && cfgPres == false {
+		return core.NewError("plan_mismatch", "读取项目配置失败；请重新运行 xmochi init 审阅")
+	}
+	if cfgPres != st.cfgPres || (cfgPres && string(cfgRaw) != string(st.cfgRaw)) {
+		return core.NewError("plan_mismatch", "项目配置在审阅后发生变化；未写入任何文件，请重新运行 xmochi init 审阅")
+	}
+	_ = cfg
+	if st.cfgPres {
+		m, present, merr := a.b.StatWorkspaceFileMode(st.root, ".xmochi/project.json")
+		if merr != nil || !present || m != st.cfgMode {
+			return core.NewError("plan_mismatch", "项目配置权限在审阅后发生变化；未写入任何文件，请重新运行 xmochi init 审阅")
+		}
+	}
+	trust, trRaw, trPres, trErr := a.b.ReadTrust()
+	if trErr != nil && !trPres {
+		return core.NewError("plan_mismatch", "读取 trust.json 失败；请重新运行 xmochi init 审阅")
+	}
+	_ = trust
+	if trPres != st.trPres || (trPres && string(trRaw) != string(st.trRaw)) {
+		return core.NewError("plan_mismatch", "trust.json 在审阅后发生变化；未写入任何文件，请重新运行 xmochi init 审阅")
+	}
+	if st.trPres {
+		m, present, merr := a.b.StatStateFileMode("trust.json")
+		if merr != nil || !present || m != st.trMode {
+			return core.NewError("plan_mismatch", "trust.json 权限在审阅后发生变化；未写入任何文件，请重新运行 xmochi init 审阅")
+		}
+	}
+	if st.regRel != "" {
+		producer := st.regProducer
+		if producer == "" {
+			return core.NewError("plan_mismatch", "生产者登记身份缺失；请重新运行 xmochi init 审阅")
+		}
+		reg, regRaw, regPres, regErr := a.b.ReadTrustedRegistration(st.project, producer)
+		_ = reg
+		if regPres != st.regPres || (regPres && string(regRaw) != string(st.regRaw)) || (regErr != nil) != (st.regErr != nil) {
+			return core.NewError("plan_mismatch", "生产者登记在审阅后发生变化；未写入任何文件，请重新运行 xmochi init 审阅")
+		}
+		if st.regPres {
+			m, present, merr := a.b.StatStateFileMode(st.regRel)
+			if merr != nil || !present || m != st.regMode {
+				return core.NewError("plan_mismatch", "生产者登记权限在审阅后发生变化；未写入任何文件，请重新运行 xmochi init 审阅")
+			}
+		}
+	}
+	return nil
+}
+
+func (a *App) verifyInteractiveAuthorization(st *interactiveInitState) *core.Error {
+	cfgNow, _, present, err := a.b.ReadConfig(st.root)
+	if err != nil {
+		return core.NewError("write_failed", "写入后无法读取项目配置："+err.Error())
+	}
+	if !present {
+		return core.NewError("write_failed", "写入后项目配置缺失")
+	}
+	norm, merr := marshalConfigApp(cfgNow)
+	if merr != nil || string(norm) != string(st.plan.desiredBytes) {
+		return core.NewError("write_failed", "写入后项目配置与计划不一致")
+	}
+	if len(st.authChecks) == 0 {
+		return nil
+	}
+	trustNow, _, trPresent, terr := a.b.ReadTrust()
+	if terr != nil || !trPresent || trustNow == nil {
+		return core.NewError("write_failed", "写入后无法读取 trust.json")
+	}
+	desiredTrustBytes, derr := marshalTrustFile(st.desiredTrust)
+	if derr != nil {
+		return core.NewError("write_failed", "信任候选序列化失败："+derr.Error())
+	}
+	desiredParsed, pxe := a.b.ParseTrustRaw(desiredTrustBytes)
+	if pxe != nil {
+		return core.NewError("write_failed", "信任候选校验失败："+pxe.Message)
+	}
+	currentTrustCanon, cerr := marshalTrustFile(trustNow)
+	if cerr != nil {
+		return core.NewError("write_failed", "读取后的 trust.json 无法规范化："+cerr.Error())
+	}
+	currentParsed, cpxe := a.b.ParseTrustRaw(currentTrustCanon)
+	if cpxe != nil {
+		return core.NewError("write_failed", "读取后的 trust.json 无法解析："+cpxe.Message)
+	}
+	if !reflect.DeepEqual(currentParsed, desiredParsed) {
+		return core.NewError("write_failed", "写入后 trust.json 与完整候选值不一致")
+	}
+	tp, ok := trustNow.Projects[st.project]
+	if !ok {
+		return core.NewError("write_failed", "写入后 trust.json 缺少项目条目")
+	}
+	if canonicalPath(tp.Root) != canonicalPath(st.root) {
+		return core.NewError("write_failed", "写入后 trust.json 项目根路径不一致")
+	}
+	checkByID := map[string]core.Check{}
+	for _, chk := range cfgNow.Checks {
+		checkByID[chk.ID] = chk
+	}
+	for _, ac := range st.authChecks {
+		chk, ok := checkByID[ac.chk.ID]
+		if !ok {
+			return core.NewError("write_failed", "写入后配置缺少检查 "+ac.chk.ID)
+		}
+		rc := resolveCheckPolicy(st.root, cfgNow, &tp, chk, st.snap)
+		if rc.AuthCode != "" || !rc.HasTrusted {
+			reason := rc.AuthCode
+			if reason == "" {
+				reason = "untrusted_command"
+			}
+			return core.NewError("write_failed", "写入后检查 "+ac.chk.ID+" 未通过授权校验（"+reason+"）")
+		}
+	}
+	if st.desiredReg != nil {
+		if tp.Producer == "" {
+			return core.NewError("write_failed", "写入后 trust.json 缺少 producer")
+		}
+		regRaw, regPresent, rerr := a.b.ReadStateFileRaw(st.regRel)
+		if rerr != nil || !regPresent {
+			return core.NewError("write_failed", "写入后无法读取生产者登记")
+		}
+		regNow, rxe := a.b.ParseRegistrationRaw(regRaw)
+		if rxe != nil {
+			return core.NewError("write_failed", "写入后生产者登记无法解析："+rxe.Message)
+		}
+		desiredRegBytes, rberr := marshalRegistrationFile(st.desiredReg)
+		if rberr != nil {
+			return core.NewError("write_failed", "登记候选序列化失败："+rberr.Error())
+		}
+		desiredRegParsed, rpxe := a.b.ParseRegistrationRaw(desiredRegBytes)
+		if rpxe != nil {
+			return core.NewError("write_failed", "登记候选校验失败："+rpxe.Message)
+		}
+		regCanon, cerr := marshalRegistrationFile(regNow)
+		if cerr != nil {
+			return core.NewError("write_failed", "读取后的生产者登记无法规范化："+cerr.Error())
+		}
+		currentRegParsed, crxe := a.b.ParseRegistrationRaw(regCanon)
+		if crxe != nil {
+			return core.NewError("write_failed", "读取后的生产者登记无法解析："+crxe.Message)
+		}
+		if !reflect.DeepEqual(currentRegParsed, desiredRegParsed) {
+			return core.NewError("write_failed", "写入后生产者登记与完整候选值不一致")
+		}
+		if !regNow.Enabled || regNow.Project != st.project || regNow.Producer != tp.Producer || regNow.Profile != tp.Profile {
+			return core.NewError("write_failed", "写入后生产者登记身份/启用状态/profile 不一致")
+		}
+		if regNow.MaxAgeSeconds <= 0 || regNow.Generation <= 0 {
+			return core.NewError("write_failed", "写入后生产者登记 generation/maxAgeSeconds 无效")
+		}
+		allowed := map[string]bool{}
+		for _, id := range regNow.Checks {
+			allowed[id] = true
+		}
+		for _, ac := range st.authChecks {
+			if !allowed[ac.chk.ID] {
+				return core.NewError("write_failed", "写入后生产者登记未包含检查 "+ac.chk.ID)
+			}
+		}
+	}
+	return nil
+}
+
+func (a *App) commitInteractiveInit(st *interactiveInitState, authRequired bool) *core.Error {
+	if xe := a.verifyReviewedStateUnchanged(st); xe != nil {
+		return xe
+	}
+	writeTrust := authRequired && st.writeTrust
+	writeReg := authRequired && st.writeReg
+	if !st.writeConfig && !writeTrust && !writeReg {
+		if authRequired {
+			return a.verifyInteractiveAuthorization(st)
+		}
+		return nil
+	}
+	if writeTrust {
+		if len(st.trustBytes) == 0 {
+			return core.NewError("write_failed", "信任写入计划缺失")
+		}
+		if _, pxe := a.b.ParseTrustRaw(st.trustBytes); pxe != nil {
+			return core.NewError("write_failed", "生成的 trust.json 未通过校验："+pxe.Message)
+		}
+	}
+	if writeReg {
+		if len(st.regBytes) == 0 || st.regRel == "" {
+			return core.NewError("write_failed", "登记写入计划缺失")
+		}
+		if _, pxe := a.b.ParseRegistrationRaw(st.regBytes); pxe != nil {
+			return core.NewError("write_failed", "生成的 registry 未通过校验："+pxe.Message)
+		}
+	}
+	j := &initJournal{Schema: 1, Root: st.root, ConfigRel: ".xmochi/project.json", StateFiles: []initJournalStateFile{}}
+	j.ConfigExisted = st.cfgPres
+	j.ConfigMode = uint32(st.cfgMode.Perm())
+	j.ConfigData = append([]byte{}, st.cfgRaw...)
+	stateBackups := map[string]appliedInitWrite{}
+	if writeReg {
+		j.StateFiles = append(j.StateFiles, initJournalStateFile{Rel: st.regRel, Existed: st.regPres, Mode: uint32(st.regMode.Perm()), Data: append([]byte{}, st.regRaw...)})
+		perm := st.regMode.Perm()
+		if perm == 0 {
+			perm = 0o600
+		}
+		stateBackups[st.regRel] = appliedInitWrite{rel: st.regRel, existed: st.regPres, mode: perm, data: append([]byte{}, st.regRaw...)}
+	}
+	if writeTrust {
+		j.StateFiles = append(j.StateFiles, initJournalStateFile{Rel: "trust.json", Existed: st.trPres, Mode: uint32(st.trMode.Perm()), Data: append([]byte{}, st.trRaw...)})
+		perm := st.trMode.Perm()
+		if perm == 0 {
+			perm = 0o600
+		}
+		stateBackups["trust.json"] = appliedInitWrite{rel: "trust.json", existed: st.trPres, mode: perm, data: append([]byte{}, st.trRaw...)}
+	}
+	jb, jerr := json.MarshalIndent(j, "", "  ")
+	if jerr != nil {
+		return core.NewError("write_failed", "无法序列化初始化事务日志："+jerr.Error())
+	}
+	if _, _, werr := a.b.WriteStateFileStatus(initJournalRel, append(jb, '\n'), 0o600); werr != nil {
+		return core.NewError("write_failed", "无法创建初始化事务日志："+werr.Error()+"；未写入任何目标文件")
+	}
+	var applied []appliedInitWrite
+	hook := func(label string) error {
+		if initInteractiveWriteHook != nil {
+			return initInteractiveWriteHook(label)
+		}
+		return nil
+	}
+	afterHook := func(label string, replaced bool) error {
+		if replaced && initInteractiveCommitCrashHook != nil && initInteractiveCommitCrashHook(label) {
+			panic("simulated init crash after " + label)
+		}
+		if initInteractiveAfterWriteHook != nil {
+			return initInteractiveAfterWriteHook(label)
+		}
+		return nil
+	}
+	fail := func(code, msg string) *core.Error {
+		rbErr := a.rollbackAppliedInitWrites(st.root, applied)
+		if rbErr != nil {
+			return core.NewError("rollback_failed", msg+"；回滚失败（事务日志保留于 "+initJournalRel+"）："+rbErr.Error())
+		}
+		if jrErr := a.b.RemoveStateFile(initJournalRel); jrErr != nil {
+			return core.NewError("rollback_failed", msg+"；已回滚但清理事务日志失败（"+initJournalRel+"）："+jrErr.Error())
+		}
+		return core.NewError(code, msg+"；已回滚到写入前状态")
+	}
+	// Write config first.
+	if st.writeConfig {
+		configRel := ".xmochi/project.json"
+		perm := st.cfgMode.Perm()
+		if !st.cfgPres || perm == 0 {
+			perm = 0o644
+		}
+		if err := hook(configRel); err != nil {
+			return fail("write_failed", "写入 .xmochi/project.json 失败："+err.Error())
+		}
+		created, replaced, werr := a.b.WriteProjectFileStatus(st.root, configRel, st.plan.desiredBytes, perm)
+		if replaced {
+			applied = append(applied, appliedInitWrite{isConfig: true, rel: configRel, existed: st.cfgPres, mode: st.cfgMode, data: append([]byte{}, st.cfgRaw...), created: created})
+		} else {
+			a.b.RemoveEmptyDirs(created)
+		}
+		if werr != nil {
+			return fail("write_failed", "写入 .xmochi/project.json 失败："+werr.Error())
+		}
+		if err := afterHook(configRel, replaced); err != nil {
+			return fail("write_failed", "写入 .xmochi/project.json 后校验失败："+err.Error())
+		}
+	}
+	if writeReg {
+		if err := hook(st.regRel); err != nil {
+			return fail("write_failed", "写入生产者登记失败："+err.Error())
+		}
+		perm := st.regMode.Perm()
+		if perm == 0 {
+			perm = 0o600
+		}
+		created, replaced, werr := a.b.WriteStateFileStatus(st.regRel, st.regBytes, perm)
+		if replaced {
+			u := stateBackups[st.regRel]
+			u.created = created
+			applied = append(applied, u)
+		} else {
+			a.b.RemoveEmptyDirs(created)
+		}
+		if werr != nil {
+			return fail("write_failed", "写入生产者登记失败："+werr.Error())
+		}
+		if err := afterHook(st.regRel, replaced); err != nil {
+			return fail("write_failed", "写入生产者登记后校验失败："+err.Error())
+		}
+	}
+	if writeTrust {
+		if err := hook("trust.json"); err != nil {
+			return fail("write_failed", "写入 trust.json 失败："+err.Error())
+		}
+		perm := st.trMode.Perm()
+		if perm == 0 {
+			perm = 0o600
+		}
+		created, replaced, werr := a.b.WriteStateFileStatus("trust.json", st.trustBytes, perm)
+		if replaced {
+			u := stateBackups["trust.json"]
+			u.created = created
+			applied = append(applied, u)
+		} else {
+			a.b.RemoveEmptyDirs(created)
+		}
+		if werr != nil {
+			return fail("write_failed", "写入 trust.json 失败："+werr.Error())
+		}
+		if err := afterHook("trust.json", replaced); err != nil {
+			return fail("write_failed", "写入 trust.json 后校验失败："+err.Error())
+		}
+	}
+	var verifyXE *core.Error
+	if authRequired {
+		verifyXE = a.verifyInteractiveAuthorization(st)
+	} else {
+		cfgNow, _, present, err := a.b.ReadConfig(st.root)
+		if err != nil || !present {
+			verifyXE = core.NewError("write_failed", "写入后无法读取项目配置")
+		} else if norm, merr := marshalConfigApp(cfgNow); merr != nil || string(norm) != string(st.plan.desiredBytes) {
+			verifyXE = core.NewError("write_failed", "写入后项目配置与计划不一致")
+		}
+	}
+	if verifyXE != nil {
+		return fail("write_failed", "写入后校验失败："+verifyXE.Message)
+	}
+	if jrErr := a.b.RemoveStateFile(initJournalRel); jrErr != nil {
+		return fail("write_failed", "提交后清理事务日志失败："+jrErr.Error())
+	}
+	return nil
+}

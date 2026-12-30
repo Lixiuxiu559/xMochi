@@ -17,6 +17,7 @@ type InitRequest struct {
 	PreviewSet  bool
 	ProjectSet  bool
 	ProjectID   string
+	Cancel      <-chan struct{}
 }
 
 type initPlan struct {
@@ -47,6 +48,10 @@ func deepCopyConfig(c *core.Config) (*core.Config, error) {
 }
 
 func (a *App) buildInitPlan(root string, existing *core.Config, existingRaw []byte, existingPresent bool, projectID string) (*initPlan, *core.Error) {
+	return a.buildInitPlanMode(root, existing, existingRaw, existingPresent, projectID, false)
+}
+
+func (a *App) buildInitPlanMode(root string, existing *core.Config, existingRaw []byte, existingPresent bool, projectID string, interactiveGoFormat bool) (*initPlan, *core.Error) {
 	disc, err := a.b.DiscoverModules(root)
 	if err != nil {
 		return nil, core.NewError(errCode(err), err.Error())
@@ -165,7 +170,7 @@ func (a *App) buildInitPlan(root string, existing *core.Config, existingRaw []by
 		}
 		var chk *core.Check
 		var reason, next string
-		if dm.Language == "Go" {
+		if dm.Language == "Go" && interactiveGoFormat {
 			chk = goFormatCheck(dm)
 			reason = "模块尚无 Go 格式检查，添加内置 gofmt -l 检查（仅检查 .go 文件；不代替测试/覆盖率）"
 			next = "运行 xmochi init（交互终端）确认授权，或补齐受信策略后运行 xmochi check --full"
@@ -329,6 +334,10 @@ func (a *App) RunInit(req InitRequest) core.InitOutput {
 	out := core.InitOutput{Schema: 1, Command: "init", Run: runID, Status: "incomplete", Exit: 2,
 		Reasons: []string{}, Changes: []core.InitChange{}, Gaps: []core.InitChange{}}
 	root := a.b.Root()
+	if xe := a.recoverPendingInitTransaction(); xe != nil {
+		out.Reasons = []string{xe.Code}
+		return out
+	}
 	// Validate explicit project option before reading any state.
 	if req.ProjectSet {
 		if req.ProjectID == "" || !isSafeProjectID(req.ProjectID) {

@@ -37,6 +37,8 @@ type resolvedCheck struct {
 	EnvDigest       string
 	DepDigest       string
 	Scope           []string
+	ToolIdentity    *core.ToolIdentity
+	InputBinding    map[string]string
 	AuthCode        string // "", missing_entry, untrusted_command, missing_input...
 	HasTrusted      bool
 	MissingEntry    bool
@@ -315,6 +317,14 @@ func resolveCheckPolicy(root string, cfg *core.Config, tp *core.TrustProject, ch
 		}
 		depMap[key] = v
 	}
+	rc.ToolIdentity = cloneToolIdentity(tc.ToolIdentity)
+	rc.InputBinding = cloneInputBinding(tc.InputBinding)
+	if tc.ToolIdentity != nil {
+		depMap["xmochi.toolIdentity"] = toolIdentityDigest(tc.ToolIdentity)
+	}
+	if len(tc.InputBinding) > 0 {
+		depMap["xmochi.inputBinding"] = inputBindingDigest(tc.InputBinding)
+	}
 	depDigest, derr := core.EncodeNameValues(depMap)
 	if derr != nil {
 		rc.AuthCode = "untrusted_command"
@@ -362,6 +372,8 @@ func policyEquivalent(a, b resolvedCheck) bool {
 	return a.AuthCode == b.AuthCode && a.HasTrusted == b.HasTrusted && a.MissingEntry == b.MissingEntry &&
 		core.EqualStrings(a.Argv, b.Argv) && a.Tool == b.Tool && a.Adapter == b.Adapter &&
 		core.EqualStrings(a.Scope, b.Scope) &&
+		toolIdentityEqual(a.ToolIdentity, b.ToolIdentity) &&
+		reflect.DeepEqual(a.InputBinding, b.InputBinding) &&
 		a.Profile == b.Profile && a.RuleDigest == b.RuleDigest && a.IdentityVersion == b.IdentityVersion &&
 		a.EnvDigest == b.EnvDigest && a.DepDigest == b.DepDigest && reflect.DeepEqual(a.Req, b.Req)
 }

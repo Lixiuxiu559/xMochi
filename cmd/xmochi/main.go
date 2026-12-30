@@ -18,9 +18,36 @@ import (
 
 func main() {
 	args := os.Args[1:]
+	suppressAutoNotify := interactiveInitInvocation(args)
 	code := run(args)
-	maybeAutoUpdateNotify(args)
+	if !suppressAutoNotify {
+		maybeAutoUpdateNotify(args)
+	}
 	os.Exit(code)
+}
+
+// interactiveInitInvocation reports whether this invocation will enter the
+// plain-TTY interactive init flow. Interactive init must not trigger the
+// unrelated automatic update network/cache side effect, even on rejection.
+func interactiveInitInvocation(args []string) bool {
+	jsonMode := false
+	filtered := make([]string, 0, len(args))
+	for _, a := range args {
+		if a == "--json" {
+			jsonMode = true
+			continue
+		}
+		filtered = append(filtered, a)
+	}
+	if jsonMode || len(filtered) == 0 || filtered[0] != "init" {
+		return false
+	}
+	for _, a := range filtered[1:] {
+		if a == "--preview" || a == "--help" || a == "-h" || a == "--apply" || strings.HasPrefix(a, "--apply=") {
+			return false
+		}
+	}
+	return isTerminalFile(os.Stdin) && isTerminalFile(os.Stdout)
 }
 
 func outJSON(v any) {
@@ -64,7 +91,7 @@ func run(args []string) int {
 	cmd := args[0]
 	rest := args[1:]
 	a := app.New(env)
-	if len(rest) == 1 && (rest[0] == "--help" || rest[0] == "-h") {
+	if !jsonMode && len(rest) == 1 && (rest[0] == "--help" || rest[0] == "-h") {
 		if txt, ok := commandHelp(cmd); ok {
 			fmt.Print(txt)
 			return 0
@@ -77,7 +104,22 @@ func run(args []string) int {
 			return usageError(jsonMode, "init", runID, errMsg)
 		}
 		if !jsonMode && !req.PreviewSet && req.ApplyDigest == "" && isTerminalFile(os.Stdin) && isTerminalFile(os.Stdout) {
-			return a.RunInitInteractive(req, os.Stdin, os.Stdout)
+			cancel := make(chan struct{})
+			sigCh := make(chan os.Signal, 1)
+			signal.Notify(sigCh, os.Interrupt, syscall.SIGTERM)
+			stop := make(chan struct{})
+			go func() {
+				select {
+				case <-sigCh:
+					close(cancel)
+				case <-stop:
+				}
+			}()
+			req.Cancel = cancel
+			code := a.RunInitInteractive(req, os.Stdin, os.Stdout)
+			signal.Stop(sigCh)
+			close(stop)
+			return code
 		}
 		out := a.RunInit(req)
 		if jsonMode {
@@ -127,7 +169,7 @@ func run(args []string) int {
 		}
 		return 0
 	case "help", "--help", "-h":
-		if len(rest) > 0 {
+		if !jsonMode && len(rest) > 0 {
 			if txt, ok := commandHelp(rest[0]); ok {
 				fmt.Print(txt)
 				return 0
@@ -462,6 +504,9 @@ func renderCheck(o core.CheckOutput) string {
 	fmt.Fprintf(&b, "%s · check %s · %s · exit %d\n", proj, o.Run, o.Status, o.Exit)
 	if len(o.Reasons) > 0 {
 		fmt.Fprintf(&b, "reasons: %s\n", strings.Join(o.Reasons, ", "))
+	}
+	if o.Notice != "" {
+		fmt.Fprintf(&b, "notice: %s\n", o.Notice)
 	}
 	if o.Scope != nil {
 		sc := o.Scope

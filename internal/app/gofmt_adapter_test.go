@@ -1,6 +1,7 @@
 package app
 
 import (
+	"encoding/json"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -115,15 +116,24 @@ func TestGofmtConfigAndTrustValidation(t *testing.T) {
 		t.Fatalf("valid gofmt config rejected: %v", xe)
 	}
 	chk := cfg.Checks[0]
-	trustJSON := `{"schema":1,"projects":{"p":{"root":"/tmp/p","producer":"local-runner","profile":"xmochi-local-v1",
-  "checks":{"fmt":{"argv":["gofmt","-l"],"tool":"gofmt@1","adapter":"gofmt@1","ruleDigest":"` +
-		core.GoFormatRuleDigest() + `","scope":["."]}}}}}`
-	tf, xe := adapter.ParseTrust([]byte(trustJSON))
+	rootDir := t.TempDir()
+	trustDoc := map[string]any{
+		"schema": 1,
+		"projects": map[string]any{"p": map[string]any{
+			"root": rootDir, "producer": "local-runner", "profile": "xmochi-local-v1",
+			"checks": map[string]any{"fmt": map[string]any{
+				"argv": []any{"gofmt", "-l"}, "tool": "gofmt@1", "adapter": "gofmt@1",
+				"ruleDigest": core.GoFormatRuleDigest(), "scope": []any{"."},
+			}},
+		}},
+	}
+	trustJSON, _ := json.Marshal(trustDoc)
+	tf, xe := adapter.ParseTrust(trustJSON)
 	if xe != nil {
 		t.Fatalf("valid gofmt trust rejected: %v", xe)
 	}
 	good := tf.Projects["p"]
-	rc := resolveCheckPolicy("/tmp/p", cfg, &good, chk, &core.Snapshot{Files: map[string]*core.SnapshotFile{}, Unsafe: map[string]string{}})
+	rc := resolveCheckPolicy(rootDir, cfg, &good, chk, &core.Snapshot{Files: map[string]*core.SnapshotFile{}, Unsafe: map[string]string{}})
 	if rc.AuthCode != "" || !rc.HasTrusted || rc.Adapter != core.GoFormatAdapter || !core.EqualStrings(rc.Scope, chk.Scope) {
 		t.Fatalf("valid gofmt policy rejected: %+v", rc)
 	}
@@ -132,7 +142,7 @@ func TestGofmtConfigAndTrustValidation(t *testing.T) {
 	tcBad := bad.Checks["fmt"]
 	tcBad.Scope = nil
 	bad.Checks["fmt"] = tcBad
-	rc = resolveCheckPolicy("/tmp/p", cfg, &bad, chk, &core.Snapshot{Files: map[string]*core.SnapshotFile{}, Unsafe: map[string]string{}})
+	rc = resolveCheckPolicy(rootDir, cfg, &bad, chk, &core.Snapshot{Files: map[string]*core.SnapshotFile{}, Unsafe: map[string]string{}})
 	if rc.AuthCode != "untrusted_command" {
 		t.Fatalf("gofmt trust without matching scope should be untrusted_command: %+v", rc)
 	}

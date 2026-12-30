@@ -22,9 +22,9 @@ Go and manual directory creation are not required. If your terminal cannot find 
 
 ## Usage
 
-In the project root, run `xmochi init` in an interactive terminal: review the scan and authorization plan, confirm, and get the project config plus protected trust/registry written in one session; then run `xmochi check --full`. Go projects get a built-in Go format check (`gofmt -l`, Go files only; it does not replace tests or coverage).
+In the project root, run `xmochi init` in an interactive terminal: before confirmation it only scans statically, runs no Git/check tools, and writes nothing; review the exact argv, tool identity, input scope, and write plan, then enter `y`/`yes` (default No) to write config plus protected trust/registry in one transaction; then run `xmochi check --full`. Go projects get a built-in Go format check (`gofmt -l`, Go files only; it does not replace tests or coverage). Custom projects can explicitly generate an editable config skeleton on the first `init`, fill in rules/scripts, re-run `init` to authorize, and run `check --full`.
 
-From a configured project root authorized on this machine, you can still run `xmochi check` directly. For first-time onboarding and authorization boundaries, see [Maintainer one-time setup](docs/usage.en.md#maintainer-one-time-setup); for a no-checkout demo, see [Example scripts](docs/usage.en.md#example-script-acquisition-on-main-not-in-the-v030-tag).
+From a configured project root authorized on this machine, you can also run `xmochi check` directly; with no incremental changes it runs no tools and prints a notice, so use `xmochi check --full` for the first full check. For first-time onboarding and authorization boundaries, see [Maintainer one-time setup](docs/usage.en.md#maintainer-one-time-setup); for a no-checkout demo, see [Example scripts](docs/usage.en.md#example-script-acquisition-on-main-not-in-the-v030-tag).
 
 Optional SonarQube integration and same-repository multiple worktrees are supported; see the [Usage guide](docs/usage.en.md).
 

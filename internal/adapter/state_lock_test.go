@@ -1,6 +1,7 @@
 package adapter
 
 import (
+	"errors"
 	"os"
 	"path/filepath"
 	"testing"
@@ -101,5 +102,31 @@ func TestWriteFileAtomicRejectsLinkedParentAndPreservesOld(t *testing.T) {
 	}
 	if fi, err := os.Lstat(filepath.Join(root, "targetdir")); err != nil || !fi.IsDir() {
 		t.Fatalf("directory target was altered: %v %v", fi, err)
+	}
+}
+
+func TestWriteFileAtomicStatusReportsReplacedOnPostRenameSyncFailure(t *testing.T) {
+	base := canonicalTempBase(t)
+	root := filepath.Join(base, "repo")
+	if err := os.MkdirAll(root, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := WriteFileAtomic(root, "state.json", []byte("old\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	atomicSyncDirHook = func(dir string) error {
+		if dir == root {
+			return errors.New("simulated dir fsync failure")
+		}
+		return nil
+	}
+	defer func() { atomicSyncDirHook = nil }()
+	created, replaced, err := WriteFileAtomicStatus(root, "state.json", []byte("new\n"), 0o600)
+	if err == nil || !replaced || len(created) != 0 {
+		t.Fatalf("post-rename sync failure should report replaced=true/error: created=%v replaced=%v err=%v", created, replaced, err)
+	}
+	got, rerr := os.ReadFile(filepath.Join(root, "state.json"))
+	if rerr != nil || string(got) != "new\n" {
+		t.Fatalf("rename should have replaced content before sync failure: %q %v", got, rerr)
 	}
 }

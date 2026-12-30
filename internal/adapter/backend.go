@@ -48,6 +48,10 @@ func (e *Env) WriteProjectFile(root, rel string, data []byte, perm os.FileMode) 
 	return WriteFileAtomic(root, rel, data, perm)
 }
 
+func (e *Env) WriteProjectFileStatus(root, rel string, data []byte, perm os.FileMode) ([]string, bool, error) {
+	return WriteFileAtomicStatus(root, rel, data, perm)
+}
+
 func (e *Env) RemoveEmptyDirs(dirs []string) { cleanupEmptyDirs(dirs) }
 
 func (e *Env) ParseConfigRaw(raw []byte) (*core.Config, *core.Error) {

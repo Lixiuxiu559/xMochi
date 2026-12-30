@@ -29,17 +29,24 @@ type CheckRequest struct {
 }
 
 type checkEntry struct {
-	chk         core.Check
-	rc          resolvedCheck
-	affected    bool
-	notApplic   string
-	expected    []string
-	tests       []string
-	objUnsafe   string
-	logical     core.LogicalInput
-	inputBytes  []byte
-	inputDigest string
-	inputErr    *core.Error
+	chk               core.Check
+	rc                resolvedCheck
+	affected          bool
+	notApplic         string
+	expected          []string
+	tests             []string
+	objUnsafe         string
+	logical           core.LogicalInput
+	inputBytes        []byte
+	inputDigest       string
+	inputErr          *core.Error
+	currentTool       *core.ToolIdentity
+	dynamicToolDigest string
+	toolErrCode       string
+	toolErrMsg        string
+	toolMismatch      bool
+	bindingCode       string
+	bindingMsg        string
 }
 
 type pendingReceipt struct {
@@ -170,6 +177,9 @@ func (a *App) RunCheck(req CheckRequest) core.CheckOutput {
 	root := a.b.Root()
 	now := a.b.ClockNow()
 	recheck := req.RecheckRun != ""
+	if xe := a.recoverPendingInitTransaction(); xe != nil {
+		return publicCheckError(runID, nil, xe.Code)
+	}
 
 	var cfg *core.Config
 	var trust *core.TrustFile
@@ -455,6 +465,51 @@ func (a *App) RunCheck(req CheckRequest) core.CheckOutput {
 		ce := &checkEntry{chk: chk}
 		ce.expected, ce.objUnsafe = expectedObjects(chk, snap)
 		ce.rc = resolveCheckPolicy(root, cfg, frozenTP, chk, snap)
+		if ce.rc.HasTrusted && ce.rc.AuthCode == "" && len(ce.rc.Argv) > 0 {
+			cur, txe := a.b.ResolveToolIdentity(root, ce.rc.Argv[0])
+			if txe == nil {
+				ce.currentTool = cur
+			}
+			if ce.rc.ToolIdentity != nil {
+				storedCur, sxe := a.b.ResolveToolIdentity(root, ce.rc.ToolIdentity.Path)
+				switch {
+				case sxe != nil && sxe.Code == "missing_tool":
+					if ce.currentTool == nil {
+						ce.toolErrCode = "missing_tool"
+						ce.toolErrMsg = sxe.Message
+					} else if !toolIdentityEqual(ce.rc.ToolIdentity, ce.currentTool) {
+						ce.toolMismatch = true
+						ce.toolErrCode = "untrusted_command"
+						ce.toolErrMsg = "工具身份与受信记录不一致（路径、权限、大小、时间或内容变化）：请重新运行 xmochi init 审阅授权后再检查（不会自动替换工具）"
+					}
+				case sxe != nil:
+					ce.toolMismatch = true
+					ce.toolErrCode = "untrusted_command"
+					ce.toolErrMsg = "工具权限/身份已变化且无法按受信记录验证（" + sxe.Message + "）；请重新运行 xmochi init 审阅授权后再检查"
+				case !toolIdentityEqual(ce.rc.ToolIdentity, storedCur):
+					ce.toolMismatch = true
+					ce.toolErrCode = "untrusted_command"
+					ce.toolErrMsg = "工具身份与受信记录不一致（路径、权限、大小、时间或内容变化）：请重新运行 xmochi init 审阅授权后再检查（不会自动替换工具）"
+				case txe != nil:
+					ce.toolErrCode = txe.Code
+					ce.toolErrMsg = txe.Message
+				case !toolIdentityEqual(ce.rc.ToolIdentity, ce.currentTool):
+					ce.toolMismatch = true
+					ce.toolErrCode = "untrusted_command"
+					ce.toolErrMsg = "工具身份与受信记录不一致（路径、权限、大小、时间或内容变化）：请重新运行 xmochi init 审阅授权后再检查（不会自动替换工具）"
+				}
+			} else if txe != nil {
+				ce.toolErrCode = txe.Code
+				ce.toolErrMsg = txe.Message
+			}
+			if ce.rc.Req.Report == core.GoFormatReport && ce.rc.ToolIdentity == nil && ce.currentTool != nil {
+				ce.dynamicToolDigest = toolIdentityDigest(ce.currentTool)
+			}
+			if code, msg := verifyInputBindingLive(a.b, root, ce.rc.InputBinding); code != "" {
+				ce.bindingCode = code
+				ce.bindingMsg = msg
+			}
+		}
 		ce.tests = testObjects(ce.expected)
 		affected := false
 		if actual == "full" {
@@ -529,7 +584,13 @@ func (a *App) RunCheck(req CheckRequest) core.CheckOutput {
 			if actual != "full" {
 				scopeChanges = capture.NetChanges
 			}
-			_, raw, dig, ierr := buildLogicalInput(root, cfg, snap, ce.chk, ce.rc, ce.expected, ce.tests, scopeChanges, scopePlan, capture.NetChanges, autoExtraDep, worktreeSalt)
+			rcForInput := ce.rc
+			if ce.dynamicToolDigest != "" {
+				if encoded, derr := core.EncodeNameValues(map[string]string{"xmochi.baseDeps": ce.rc.DepDigest, "xmochi.toolIdentity": ce.dynamicToolDigest}); derr == nil {
+					rcForInput.DepDigest = encoded
+				}
+			}
+			_, raw, dig, ierr := buildLogicalInput(root, cfg, snap, ce.chk, rcForInput, ce.expected, ce.tests, scopeChanges, scopePlan, capture.NetChanges, autoExtraDep, worktreeSalt)
 			if ierr != nil {
 				ce.inputErr = ierr
 			} else {
@@ -684,38 +745,38 @@ func (a *App) RunCheck(req CheckRequest) core.CheckOutput {
 	if frozenTP != nil && frozenTP.Producer != "" {
 		preflightReg, preflightRegRaw, preflightRegPresent, preflightRegErr = a.b.ReadTrustedRegistration(project, frozenTP.Producer)
 	}
-	registrationFailure := func(checkID, profile string) (string, string) {
+	validateRegistration := func(reg *core.Registration, raw []byte, present bool, rerr error, checkID, profile string, baseline *core.Registration) (string, string) {
 		if frozenTP == nil || frozenTP.Producer == "" {
 			return "", ""
 		}
 		regPath := filepath.Join(a.b.StatePath(), "registry", project, frozenTP.Producer+".json")
-		if preflightRegErr != nil {
-			code := errCode(preflightRegErr)
+		if rerr != nil {
+			code := errCode(rerr)
 			if code == "" || code == "error" || code == "not_found" {
 				code = "untrusted_receipt"
 			}
-			if preflightRegPresent {
+			if present {
 				return code, "生产者登记 " + regPath + " 无法读取或格式无效（" + code + "）；修正该登记或运行 xmochi init 重新授权；不要放宽权限"
 			}
 			return code, "生产者登记 " + regPath + " 无法读取（" + code + "）；核对受保护状态目录与权限后重试；不要放宽权限"
 		}
-		if preflightReg == nil {
+		if reg == nil {
 			return "untrusted_receipt", "缺少生产者登记 " + regPath + "；运行 xmochi init（交互终端）重新确认授权，或由维护者创建启用登记；不要放宽权限"
 		}
-		if preflightReg.Project != project || preflightReg.Producer != frozenTP.Producer {
+		if reg.Project != project || reg.Producer != frozenTP.Producer {
 			return "untrusted_receipt", "生产者登记 " + regPath + " 的项目或生产者身份不匹配；核对 trust.json 与登记，或运行 xmochi init 重新授权"
 		}
-		if !preflightReg.Enabled {
+		if !reg.Enabled {
 			return "stale_report", "生产者登记 " + regPath + " 已禁用；运行 xmochi init 重新授权或由维护者恢复启用登记；不要放宽权限"
 		}
-		if preflightReg.Profile == "" || preflightReg.MaxAgeSeconds <= 0 {
-			return "untrusted_receipt", "生产者登记 " + regPath + " 的 profile 或 maxAgeSeconds 无效；运行 xmochi init 重新授权或修正登记；不要放宽权限"
+		if reg.Profile == "" || reg.MaxAgeSeconds <= 0 || reg.Generation <= 0 {
+			return "untrusted_receipt", "生产者登记 " + regPath + " 的 profile、generation 或 maxAgeSeconds 无效；运行 xmochi init 重新授权或修正登记；不要放宽权限"
 		}
-		if profile != "" && preflightReg.Profile != profile {
+		if profile != "" && reg.Profile != profile {
 			return "stale_report", "生产者登记 " + regPath + " 的 profile 与受信策略不一致；运行 xmochi init 重新授权或由维护者核对 trust.json 与登记"
 		}
 		allowed := false
-		for _, c := range preflightReg.Checks {
+		for _, c := range reg.Checks {
 			if c == checkID {
 				allowed = true
 				break
@@ -724,8 +785,21 @@ func (a *App) RunCheck(req CheckRequest) core.CheckOutput {
 		if !allowed {
 			return "stale_report", "生产者登记 " + regPath + " 的 checks 未包含 " + checkID + "；运行 xmochi init 重新授权或由维护者更新登记"
 		}
-		_ = preflightRegRaw
+		if baseline != nil && reg.Generation != baseline.Generation {
+			return "stale_report", "生产者登记 " + regPath + " 的 generation 在运行期间发生变化（原 " + strconv.Itoa(baseline.Generation) + "，现 " + strconv.Itoa(reg.Generation) + "）；请重新运行 xmochi init 重新授权"
+		}
+		_ = raw
 		return "", ""
+	}
+	registrationFailure := func(checkID, profile string) (string, string) {
+		return validateRegistration(preflightReg, preflightRegRaw, preflightRegPresent, preflightRegErr, checkID, profile, nil)
+	}
+	registrationLaunchFailure := func(checkID, profile string) (string, string) {
+		if frozenTP == nil || frozenTP.Producer == "" {
+			return "", ""
+		}
+		reg, raw, present, err := a.b.ReadTrustedRegistration(project, frozenTP.Producer)
+		return validateRegistration(reg, raw, present, err, checkID, profile, preflightReg)
 	}
 
 	type itemTrack struct {
@@ -774,18 +848,18 @@ func (a *App) RunCheck(req CheckRequest) core.CheckOutput {
 		}
 		return reg, true
 	}
-	// authorizeLaunch re-reads the latest protected policy from disk at every
-	// native tool launch boundary (initial queue and bounded retry). It never
-	// trusts the earlier planning/round snapshot. On denial the caller must not
-	// start a process; the item is failed under the latest requirements.
-	authorizeLaunch := func(ce *checkEntry, item *core.Item) (bool, string) {
+	// authorizeLaunch re-reads the latest protected trust, registration, tool
+	// identity and bound workspace inputs at every native tool launch boundary
+	// (including each gofmt chunk). On denial the caller must not start a
+	// process.
+	authorizeLaunch := func(ce *checkEntry, item *core.Item) (bool, string, string) {
 		freshTrust, _, present, err := a.b.ReadTrust()
 		if err != nil || !present || freshTrust == nil {
-			return false, "untrusted_command"
+			return false, "untrusted_command", untrustedCommandNext(a.b.StatePath(), project, root, ce.chk)
 		}
 		tp, ok := freshTrust.Projects[project]
 		if !ok {
-			return false, "untrusted_command"
+			return false, "untrusted_command", untrustedCommandNext(a.b.StatePath(), project, root, ce.chk)
 		}
 		effectiveTP, _, effReason := a.effectiveTrustForRoot(project, root, cfg, &tp)
 		rcNow := resolveCheckPolicy(root, cfg, &tp, ce.chk, snap)
@@ -801,13 +875,28 @@ func (a *App) RunCheck(req CheckRequest) core.CheckOutput {
 				reason = "untrusted_command"
 			}
 			ce.rc.Req = rcNow.Req
-			return false, reason
+			return false, reason, untrustedCommandNext(a.b.StatePath(), project, root, ce.chk)
 		}
 		if !policyEquivalent(ce.rc, rcNow) {
 			ce.rc.Req = rcNow.Req
-			return false, "untrusted_command"
+			return false, "untrusted_command", untrustedCommandNext(a.b.StatePath(), project, root, ce.chk)
 		}
-		return true, ""
+		if frozenTP != nil && frozenTP.Producer != "" {
+			if reason, next := registrationLaunchFailure(ce.chk.ID, rcNow.Profile); reason != "" {
+				ce.rc.Req = rcNow.Req
+				return false, reason, next
+			}
+		}
+		if code, next := a.verifyLiveToolAndBinding(root, ce, &rcNow, true); code != "" {
+			ce.rc.Req = rcNow.Req
+			return false, code, next
+		}
+		if capture != nil {
+			if dr := a.b.DetectInputDrift(root, capture); dr.Err != nil || len(dr.ChangedPaths) > 0 || dr.RefsChanged || dr.AllAffected || dr.IndexChanged {
+				return false, "input_changed", "输入在检查期间发生变化，已停止后续启动；请重新发起检查"
+			}
+		}
+		return true, "", ""
 	}
 	executeEntry := func(i int, ce *checkEntry, rejectReasons []string) {
 		item := &items[i]
@@ -840,9 +929,14 @@ func (a *App) RunCheck(req CheckRequest) core.CheckOutput {
 		skipScratchCleanup := false
 		var started, finished time.Time
 		if ce.rc.Req.Report == core.GoFormatReport {
+			authNext := ""
 			res := a.runGofmtCheck(scratch, workdir, ce.rc.Argv, ce.expected, ce.chk, ce.rc.Tool,
 				time.Duration(ce.rc.Req.TimeoutSeconds)*time.Second, req.Cancel,
-				func() (bool, string) { return authorizeLaunch(ce, item) })
+				func() (bool, string) {
+					ok, reason, next := authorizeLaunch(ce, item)
+					authNext = next
+					return ok, reason
+				})
 			started, finished = res.started, res.finished
 			if res.stop {
 				stopSchedule = true
@@ -850,7 +944,13 @@ func (a *App) RunCheck(req CheckRequest) core.CheckOutput {
 			skipScratchCleanup = res.skipCleanup
 			primary = res.primary
 			customNext = res.next
-			if primary == "untrusted_command" {
+			if authNext != "" {
+				customNext = authNext
+			}
+			if primary == "missing_tool" && customNext == "" {
+				customNext = toolFailureNext(ce.rc.Argv, primary)
+			}
+			if primary == "untrusted_command" && customNext == "" {
 				customNext = untrustedCommandNext(a.b.StatePath(), project, root, ce.chk)
 			}
 			if primary == "" {
@@ -869,11 +969,18 @@ func (a *App) RunCheck(req CheckRequest) core.CheckOutput {
 				}
 			}
 		} else {
-			if authorized, reason := authorizeLaunch(ce, item); !authorized {
-				_ = a.b.CleanupDir(scratch)
+			if authorized, reason, next := authorizeLaunch(ce, item); !authorized {
+				if cerr := a.b.CleanupDir(scratch); cerr != nil {
+					reason = "cleanup_unconfirmed"
+					next = "清理受信命令隔离目录失败（" + cerr.Error() + "）；未完成检查，未发布回执；请检查缓存目录后重试"
+				}
 				clearItemInvalid(item, ce, reason)
-				if reason == "untrusted_command" {
+				if next != "" {
+					item.Next = next
+				} else if reason == "untrusted_command" {
 					item.Next = untrustedCommandNext(a.b.StatePath(), project, root, ce.chk)
+				} else if reason == "missing_tool" {
+					item.Next = toolFailureNext(ce.rc.Argv, reason)
 				}
 				track[i].reused = nil
 				track[i].violationReasons = nil
@@ -1112,17 +1219,23 @@ func (a *App) RunCheck(req CheckRequest) core.CheckOutput {
 			item.Metrics = placeholderMetrics(ce.rc.Req, "not_run")
 			return
 		}
-		// A trusted producer that cannot seal a receipt must fail before any
-		// tool launch (never execute first and report untrusted_receipt later).
-		if ce.rc.HasTrusted && ce.rc.AuthCode == "" && frozenTP != nil && frozenTP.Producer != "" {
-			if reason, next := registrationFailure(ce.chk.ID, ce.rc.Profile); reason != "" {
-				item.State = "incomplete"
-				item.Source = "none"
-				item.Reason = ptrStr(reason)
-				item.Next = next
-				item.Metrics = placeholderMetrics(ce.rc.Req, "not_run")
-				return
-			}
+		// Binding/mode drift or a replaced tool invalidates existing trust even
+		// when an old receipt exists; stop before reuse and execution.
+		if ce.bindingCode != "" {
+			item.State = "incomplete"
+			item.Source = "none"
+			item.Reason = ptrStr(ce.bindingCode)
+			item.Next = ce.bindingMsg
+			item.Metrics = placeholderMetrics(ce.rc.Req, "not_run")
+			return
+		}
+		if ce.toolMismatch {
+			item.State = "incomplete"
+			item.Source = "none"
+			item.Reason = ptrStr("untrusted_command")
+			item.Next = ce.toolErrMsg
+			item.Metrics = placeholderMetrics(ce.rc.Req, "not_run")
+			return
 		}
 		// Reuse verification.
 		var validEvidence []*core.ReceiptEvidence
@@ -1304,6 +1417,30 @@ func (a *App) RunCheck(req CheckRequest) core.CheckOutput {
 			item.Metrics = placeholderMetrics(ce.rc.Req, "not_run")
 			return
 		}
+		// Only when no valid reused receipt exists and a local process would be
+		// needed do we require this machine's seal producer registration.
+		if ce.rc.HasTrusted && ce.rc.AuthCode == "" && frozenTP != nil && frozenTP.Producer != "" {
+			if reason, next := registrationFailure(ce.chk.ID, ce.rc.Profile); reason != "" {
+				item.State = "incomplete"
+				item.Source = "none"
+				item.Reason = ptrStr(reason)
+				item.Next = next
+				item.Metrics = placeholderMetrics(ce.rc.Req, "not_run")
+				return
+			}
+		}
+		if ce.toolErrCode != "" {
+			item.State = "incomplete"
+			item.Source = "none"
+			item.Reason = ptrStr(ce.toolErrCode)
+			if ce.toolMismatch && ce.toolErrMsg != "" {
+				item.Next = ce.toolErrMsg
+			} else {
+				item.Next = toolFailureNext(ce.rc.Argv, ce.toolErrCode)
+			}
+			item.Metrics = placeholderMetrics(ce.rc.Req, "not_run")
+			return
+		}
 		executeEntry(i, ce, rejectReasons)
 	}
 	_ = allowedPublish
@@ -1338,6 +1475,9 @@ func (a *App) RunCheck(req CheckRequest) core.CheckOutput {
 		reg, code := freshRegistrationFor(ev.Producer)
 		if reg == nil {
 			return false, code
+		}
+		if frozenTP != nil && ev.Producer == frozenTP.Producer && preflightReg != nil && reg.Generation != preflightReg.Generation {
+			return false, "stale_report"
 		}
 		if _, xe := a.b.VerifyReceiptStructure(project, ev.Producer, reg, ev.Dir, a.b.ClockNow()); xe != nil {
 			return false, xe.Code
@@ -1378,6 +1518,9 @@ func (a *App) RunCheck(req CheckRequest) core.CheckOutput {
 		pr := pendingFor(itemID)
 		if pr == nil {
 			return false, "untrusted_receipt"
+		}
+		if preflightReg == nil || preflightRegErr != nil || reg.Generation != preflightReg.Generation {
+			return false, "stale_report"
 		}
 		if pr.producer != frozenTP.Producer || reg.Generation != pr.gen || reg.Profile != pr.profile {
 			return false, "stale_report"
@@ -1858,6 +2001,24 @@ func (a *App) RunCheck(req CheckRequest) core.CheckOutput {
 					continue
 				}
 			}
+			if item.Source == "reused" || item.Source == "executed" {
+				requireTool := item.Source == "executed"
+				if code, next := a.verifyLiveToolAndBinding(root, ce, &ce.rc, requireTool); code != "" {
+					clearItemInvalid(item, ce, code)
+					if next != "" {
+						item.Next = next
+					}
+					track[i].reused = nil
+					track[i].violationReasons = nil
+					track[i].hadEvidence = false
+					track[i].handoff = nil
+					invalidatedItems[ce.chk.ID] = true
+					if item.Required {
+						finalPolicyReasons = append(finalPolicyReasons, code)
+					}
+					continue
+				}
+			}
 			if item.Source == "reused" && track[i].reused != nil {
 				ev := track[i].reused
 				ok, reason := verifyReusedFresh(ev)
@@ -2284,6 +2445,18 @@ func (a *App) RunCheck(req CheckRequest) core.CheckOutput {
 		reasons = []string{}
 	}
 	out.Reasons = reasons
+	if out.Status == "pass" && scopePlan.Requested == "incremental" && actual == "incremental" && len(items) > 0 {
+		allSkipped := true
+		for i := range items {
+			if items[i].State != "not_applicable" {
+				allSkipped = false
+				break
+			}
+		}
+		if allSkipped {
+			out.Notice = "无增量变化，未执行任何检查（no incremental changes; no checks executed）；首次完整体检请运行 xmochi check --full"
+		}
+	}
 	// Global snapshot digest.
 	cfgJSON, _ := json.Marshal(cfg)
 	policy := core.DigestBytes(append(cfgJSON, []byte(trustDigest)...))
@@ -2448,7 +2621,12 @@ func overrideWithReject(primary string, rejects []string) string {
 		}
 		return false
 	}
-	if primary == "missing_entry" || primary == "missing_tool" {
+	if primary == "missing_tool" {
+		// Missing tool is actionable and must not be hidden by stale receipt
+		// rejection reasons when an execution would be needed.
+		return primary
+	}
+	if primary == "missing_entry" {
 		for _, pref := range []string{"stale_report", "duplicate_key", "missing_attachment", "zero_tests", "scope_incomplete", "incomplete_report"} {
 			if has(pref) {
 				return pref

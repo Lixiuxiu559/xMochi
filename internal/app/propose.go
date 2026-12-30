@@ -446,6 +446,9 @@ func (a *App) RunProposal(req ProposalRequest) core.BaselineProposalOutput {
 	runID := a.b.NewRunID()
 	out := baseProposalOut(runID)
 	root := a.b.Root()
+	if xe := a.recoverPendingInitTransaction(); xe != nil {
+		return proposalFail(&out, nil, xe.Code, proposalFailureHint{})
+	}
 
 	if req.History == "" || req.CheckID == "" {
 		return proposalFail(&out, nil, "invalid_history", proposalFailureHint{})

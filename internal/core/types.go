@@ -74,6 +74,8 @@ type TrustCheck struct {
 	RuleDigest      string            `json:"ruleDigest,omitempty"`
 	Profile         string            `json:"profile,omitempty"`
 	IdentityVersion string            `json:"identityVersion,omitempty"`
+	ToolIdentity    *ToolIdentity     `json:"toolIdentity,omitempty"`
+	InputBinding    map[string]string `json:"inputBinding,omitempty"`
 	ExecutionFiles  map[string]string `json:"executionFiles,omitempty"`
 	Scope           []string          `json:"scope,omitempty"`
 	Environment     map[string]string `json:"environment,omitempty"`
@@ -244,6 +246,7 @@ type CheckOutput struct {
 	HasBase   bool          `json:"-"`
 	Remote    *RemoteStatus `json:"remote,omitempty"`
 	RemoteRun *RemoteRun    `json:"remoteRun,omitempty"`
+	Notice    string        `json:"notice,omitempty"`
 	Items     []Item        `json:"items,omitempty"`
 	ItemsSet  bool          `json:"-"`
 }

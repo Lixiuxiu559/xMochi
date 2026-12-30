@@ -413,18 +413,23 @@ func writeExclusive(path string, data []byte, mode os.FileMode) error {
 	return nil
 }
 
-// WriteFileAtomic writes temp + fsync + rename in the target directory,
-// rejecting symlink targets and preserving the old file on failure.
-func WriteFileAtomic(root, rel string, data []byte, perm os.FileMode) (createdDirs []string, err error) {
+// atomicSyncDirHook is a package-internal test seam simulating a directory
+// fsync failure after rename.
+var atomicSyncDirHook func(dir string) error
+
+// WriteFileAtomicStatus writes temp + fsync + rename in the target directory,
+// rejecting symlink targets and preserving the old file on failure. replaced
+// reports whether the rename to the target path succeeded, even when a later
+// directory fsync fails; callers must register an undo in that case.
+func WriteFileAtomicStatus(root, rel string, data []byte, perm os.FileMode) (createdDirs []string, replaced bool, err error) {
 	if !SafeRelPath(rel) {
-		return nil, xerr("invalid_path", "path escapes project root")
+		return nil, false, xerr("invalid_path", "path escapes project root")
 	}
 	full := filepath.Join(root, filepath.FromSlash(rel))
 	dir := filepath.Dir(full)
 	if err := checkNoSymlinkPath(dir); err != nil {
-		return nil, err
+		return nil, false, err
 	}
-	// Create missing parent directories one by one, remembering them for cleanup.
 	var missing []string
 	cur := dir
 	for {
@@ -433,7 +438,7 @@ func WriteFileAtomic(root, rel string, data []byte, perm os.FileMode) (createdDi
 			break
 		}
 		if !os.IsNotExist(statErr) {
-			return nil, statErr
+			return nil, false, statErr
 		}
 		missing = append(missing, cur)
 		parent := filepath.Dir(cur)
@@ -442,35 +447,45 @@ func WriteFileAtomic(root, rel string, data []byte, perm os.FileMode) (createdDi
 		}
 		cur = parent
 	}
+	createdSet := map[string]bool{}
 	for i := len(missing) - 1; i >= 0; i-- {
 		if err := os.Mkdir(missing[i], 0o755); err != nil {
-			// Another process may have created it.
 			if fi, e := os.Lstat(missing[i]); e != nil || !fi.IsDir() {
-				return missing, err
+				for _, d := range missing {
+					if createdSet[d] {
+						createdDirs = append(createdDirs, d)
+					}
+				}
+				return createdDirs, false, err
 			}
 		} else {
-			createdDirs = append(createdDirs, missing[i])
+			createdSet[missing[i]] = true
+		}
+	}
+	for _, d := range missing {
+		if createdSet[d] {
+			createdDirs = append(createdDirs, d)
 		}
 	}
 	if err := checkNoSymlinkPath(full); err != nil {
-		return createdDirs, err
+		return createdDirs, false, err
 	}
 	if fi, err := os.Lstat(full); err == nil {
 		if isLinkOrReparse(fi) {
-			return createdDirs, xerr("unsafe_link", "refusing symlink target")
+			return createdDirs, false, xerr("unsafe_link", "refusing symlink target")
 		}
 		if !fi.Mode().IsRegular() {
-			return createdDirs, xerr("invalid_file", "target is not a regular file")
+			return createdDirs, false, xerr("invalid_file", "target is not a regular file")
 		}
 	} else if !os.IsNotExist(err) {
-		return createdDirs, err
+		return createdDirs, false, err
 	}
 	var rnd [8]byte
 	_, _ = rand.Read(rnd[:])
 	tmp := filepath.Join(dir, "."+filepath.Base(full)+".tmp-"+hex.EncodeToString(rnd[:]))
 	f, err := writeExclusiveOpen(tmp, perm)
 	if err != nil {
-		return createdDirs, err
+		return createdDirs, false, err
 	}
 	cleanup := true
 	defer func() {
@@ -480,27 +495,38 @@ func WriteFileAtomic(root, rel string, data []byte, perm os.FileMode) (createdDi
 	}()
 	if _, err := f.Write(data); err != nil {
 		f.Close()
-		return createdDirs, err
+		return createdDirs, false, err
 	}
 	if err := f.Chmod(perm); err != nil {
 		f.Close()
-		return createdDirs, err
+		return createdDirs, false, err
 	}
 	if err := f.Sync(); err != nil {
 		f.Close()
-		return createdDirs, err
+		return createdDirs, false, err
 	}
 	if err := f.Close(); err != nil {
-		return createdDirs, err
+		return createdDirs, false, err
 	}
 	if err := renameReplace(tmp, full); err != nil {
-		return createdDirs, err
+		return createdDirs, false, err
 	}
 	cleanup = false
-	if err := syncDir(dir); err != nil {
-		return createdDirs, err
+	if atomicSyncDirHook != nil {
+		if err := atomicSyncDirHook(dir); err != nil {
+			return createdDirs, true, err
+		}
+	} else if err := syncDir(dir); err != nil {
+		return createdDirs, true, err
 	}
-	return createdDirs, nil
+	return createdDirs, true, nil
+}
+
+// WriteFileAtomic writes temp + fsync + rename in the target directory,
+// rejecting symlink targets and preserving the old file on failure.
+func WriteFileAtomic(root, rel string, data []byte, perm os.FileMode) (createdDirs []string, err error) {
+	createdDirs, _, err = WriteFileAtomicStatus(root, rel, data, perm)
+	return createdDirs, err
 }
 
 func cleanupEmptyDirs(dirs []string) {
@@ -552,36 +578,40 @@ func (e *Env) AcquireLock(name string) (func(), error) {
 // WriteStateFile writes a protected state file relative to the state root with
 // owner-only permissions. Parent directories are created with 0700 and the
 // path is checked for symlinks/reparse points before and during the atomic
-// write. The returned createdDirs can be removed on rollback when empty.
+// write. The returned createdDirs are ordered child-first for rollback.
 func (e *Env) WriteStateFile(rel string, data []byte, perm os.FileMode) ([]string, error) {
+	created, _, err := e.WriteStateFileStatus(rel, data, perm)
+	return created, err
+}
+
+// WriteStateFileStatus is WriteStateFile plus whether the target rename
+// replaced/created the file even if the subsequent directory fsync failed.
+func (e *Env) WriteStateFileStatus(rel string, data []byte, perm os.FileMode) ([]string, bool, error) {
 	if e.StateDir == "" {
-		return nil, xerr("state_error", "state dir unset")
+		return nil, false, xerr("state_error", "state dir unset")
 	}
 	if !SafeRelPath(rel) || rel == "." {
-		return nil, xerr("invalid_path", "invalid state file path")
+		return nil, false, xerr("invalid_path", "invalid state file path")
 	}
 	if err := e.EnsureStateDir(); err != nil {
-		return nil, err
+		return nil, false, err
 	}
 	full := filepath.Join(e.StateDir, filepath.FromSlash(rel))
 	if err := e.CheckProtected(full, false); err != nil {
-		return nil, err
+		return nil, false, err
 	}
 	parent := filepath.Dir(full)
-	// Record missing parent directories deepest-first so callers can remove
-	// created directories cleanly after a rollback (os.Remove on a non-empty
-	// parent fails, so child-first order matters).
 	var createdParents []string
 	for cur := parent; ; {
 		fi, serr := os.Lstat(cur)
 		if serr == nil {
 			if isLinkOrReparse(fi) || !fi.IsDir() {
-				return nil, xerr("invalid_file", "state parent is not a safe directory")
+				return nil, false, xerr("invalid_file", "state parent is not a safe directory")
 			}
 			break
 		}
 		if !os.IsNotExist(serr) {
-			return nil, serr
+			return nil, false, serr
 		}
 		createdParents = append(createdParents, cur)
 		next := filepath.Dir(cur)
@@ -592,19 +622,21 @@ func (e *Env) WriteStateFile(rel string, data []byte, perm os.FileMode) ([]strin
 	}
 	if err := ensureDirNoSymlink(parent, 0o700, false); err != nil {
 		cleanupEmptyDirs(createdParents)
-		return nil, err
+		return nil, false, err
 	}
 	if err := e.CheckProtected(full, false); err != nil {
 		cleanupEmptyDirs(createdParents)
-		return nil, err
+		return nil, false, err
 	}
-	created, err := WriteFileAtomic(e.StateDir, rel, data, perm)
+	created, replaced, err := WriteFileAtomicStatus(e.StateDir, rel, data, perm)
+	allCreated := append(createdParents, created...)
 	if err != nil {
-		cleanupEmptyDirs(created)
-		cleanupEmptyDirs(createdParents)
-		return nil, err
+		if !replaced {
+			cleanupEmptyDirs(allCreated)
+		}
+		return allCreated, replaced, err
 	}
-	return append(createdParents, created...), nil
+	return allCreated, true, nil
 }
 
 // RemoveStateFile removes one protected regular state file without following
@@ -641,6 +673,9 @@ func (e *Env) RemoveStateFile(rel string) error {
 	if err := os.Remove(full); err != nil && !os.IsNotExist(err) {
 		return err
 	}
+	if err := syncDir(filepath.Dir(full)); err != nil {
+		return err
+	}
 	return nil
 }
 
@@ -666,6 +701,9 @@ func (e *Env) RemoveWorkspaceFile(root, rel string) error {
 		return xerr("invalid_file", "workspace target is not a regular file")
 	}
 	if err := os.Remove(full); err != nil && !os.IsNotExist(err) {
+		return err
+	}
+	if err := syncDir(filepath.Dir(full)); err != nil {
 		return err
 	}
 	return nil

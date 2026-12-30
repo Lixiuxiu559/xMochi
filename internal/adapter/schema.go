@@ -701,7 +701,7 @@ func ParseTrust(raw []byte) (*core.TrustFile, *XError) {
 			if e != nil {
 				return nil, fromSJ(e)
 			}
-			allowed := []string{"argv", "tool", "adapter", "ruleDigest", "profile", "identityVersion", "executionFiles", "scope", "environment", "dependencies", "severity", "required", "tests", "timeoutSeconds", "findingExits", "attachments", "metrics"}
+			allowed := []string{"argv", "tool", "adapter", "ruleDigest", "profile", "identityVersion", "executionFiles", "scope", "toolIdentity", "inputBinding", "environment", "dependencies", "severity", "required", "tests", "timeoutSeconds", "findingExits", "attachments", "metrics"}
 			if xe := requireKeys(co, cp, allowed, []string{"argv", "tool", "adapter"}); xe != nil {
 				return nil, xe
 			}
@@ -754,6 +754,31 @@ func ParseTrust(raw []byte) (*core.TrustFile, *XError) {
 					if !SafeRelPath(s) {
 						return nil, xerr("invalid_value", "trust scope path invalid: "+s)
 					}
+				}
+			}
+			if tv, ok := co["toolIdentity"]; ok {
+				if tc.ToolIdentity, xe = parseToolIdentity(tv, cp+".toolIdentity"); xe != nil {
+					return nil, xe
+				}
+			}
+			if bv, ok := co["inputBinding"]; ok {
+				bo, e := sj.AsObject(bv, cp+".inputBinding")
+				if e != nil {
+					return nil, fromSJ(e)
+				}
+				tc.InputBinding = map[string]string{}
+				for k, val := range bo {
+					if !SafeRelPath(k) {
+						return nil, xerr("invalid_value", "trust inputBinding path invalid: "+k)
+					}
+					s, e := sj.AsString(val, cp+".inputBinding."+sj.SafeKey(k))
+					if e != nil {
+						return nil, fromSJ(e)
+					}
+					if _, _, ok := core.ParseInputBindingValue(s); !ok {
+						return nil, xerr("invalid_value", "trust inputBinding value invalid for "+k)
+					}
+					tc.InputBinding[k] = s
 				}
 			}
 			if ev, ok := co["executionFiles"]; ok {
@@ -865,6 +890,63 @@ func ParseTrust(raw []byte) (*core.TrustFile, *XError) {
 		tf.Projects[proj] = tp
 	}
 	return tf, nil
+}
+
+func parseToolIdentity(v any, p string) (*core.ToolIdentity, *XError) {
+	o, e := sj.AsObject(v, p)
+	if e != nil {
+		return nil, fromSJ(e)
+	}
+	if xe := requireKeys(o, p, []string{"path", "realPath", "mode", "size", "modTimeNanos", "dev", "ino", "digest"}, []string{"path", "mode", "size", "modTimeNanos", "digest"}); xe != nil {
+		return nil, xe
+	}
+	ti := &core.ToolIdentity{}
+	var sjerr *sj.Error
+	if ti.Path, sjerr = sj.AsString(o["path"], p+".path"); sjerr != nil {
+		return nil, fromSJ(sjerr)
+	}
+	if ti.Path == "" || !filepath.IsAbs(ti.Path) {
+		return nil, xerr("invalid_value", "toolIdentity path must be absolute")
+	}
+	if rv, ok := o["realPath"]; ok && rv != nil {
+		if ti.RealPath, sjerr = sj.AsString(rv, p+".realPath"); sjerr != nil {
+			return nil, fromSJ(sjerr)
+		}
+	}
+	mode, _, xe := getInt(o, "mode", p, true)
+	if xe != nil {
+		return nil, xe
+	}
+	if mode <= 0 {
+		return nil, xerr("invalid_value", "toolIdentity mode must be positive")
+	}
+	ti.Mode = uint32(mode)
+	size, _, xe := getInt(o, "size", p, true)
+	if xe != nil {
+		return nil, xe
+	}
+	if size < 0 {
+		return nil, xerr("invalid_value", "toolIdentity size must be non-negative")
+	}
+	ti.Size = int64(size)
+	mt, _, xe := getInt(o, "modTimeNanos", p, true)
+	if xe != nil {
+		return nil, xe
+	}
+	ti.ModTimeNanos = int64(mt)
+	if ti.Dev, _, xe = getStr(o, "dev", p, false, ""); xe != nil {
+		return nil, xe
+	}
+	if ti.Ino, _, xe = getStr(o, "ino", p, false, ""); xe != nil {
+		return nil, xe
+	}
+	if ti.Digest, sjerr = sj.AsString(o["digest"], p+".digest"); sjerr != nil {
+		return nil, fromSJ(sjerr)
+	}
+	if !isHex64(ti.Digest) {
+		return nil, xerr("invalid_value", "toolIdentity digest must be 64 lowercase hex chars")
+	}
+	return ti, nil
 }
 
 func dO(m map[string]any) map[string]any { return m }

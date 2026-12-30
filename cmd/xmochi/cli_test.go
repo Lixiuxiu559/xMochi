@@ -19,6 +19,8 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+
+	"github.com/Lixiuxiu559/xMochi/internal/core"
 )
 
 func testExeName() string {
@@ -496,5 +498,68 @@ func TestCLIHelpAndNonInteractiveInitContract(t *testing.T) {
 	}
 	if _, err := os.Stat(filepath.Join(proj, ".xmochi")); !os.IsNotExist(err) {
 		t.Fatal("bare non-TTY reject must not write config")
+	}
+}
+
+func TestCLIJSONHelpCompatibilityAndNoticeRender(t *testing.T) {
+	bin := buildTestBinary(t, "v1.1.0")
+	home := evalTempDir(t)
+	env := testEnv(home, "", "")
+	// --json subcommand --help keeps v0.3.0 JSON usage_error/2 behavior.
+	for _, cmd := range []string{"init", "check", "update"} {
+		stdout, stderr, code := runTestBinary(t, bin, []string{"--json", cmd, "--help"}, home, env)
+		if code != 2 || stderr != "" {
+			t.Fatalf("--json %s --help: code=%d stderr=%q stdout=%q", cmd, code, stderr, stdout)
+		}
+		if strings.Count(strings.TrimSpace(stdout), "\n") != 0 {
+			t.Fatalf("--json %s --help must be a single JSON line: %q", cmd, stdout)
+		}
+		var doc map[string]any
+		if err := json.Unmarshal([]byte(stdout), &doc); err != nil {
+			t.Fatalf("--json %s --help invalid JSON: %v %q", cmd, err, stdout)
+		}
+		if doc["schema"] != float64(1) || doc["command"] != cmd || doc["status"] != "incomplete" ||
+			doc["exit"] != float64(2) {
+			t.Fatalf("--json %s --help JSON fields wrong: %v", cmd, doc)
+		}
+		reasons, _ := doc["reasons"].([]any)
+		if len(reasons) != 1 || reasons[0] != "usage_error" {
+			t.Fatalf("--json %s --help reasons wrong: %v", cmd, doc)
+		}
+	}
+	// Baseline text-help routing for --json --help and help init --json.
+	for _, args := range [][]string{{"--json", "--help"}, {"help", "init", "--json"}} {
+		stdout, stderr, code := runTestBinary(t, bin, args, home, env)
+		if code != 0 || stderr != "" || !strings.Contains(stdout, "Usage:") || strings.HasPrefix(strings.TrimSpace(stdout), "{") {
+			t.Fatalf("%v should keep text root help/0 behavior: code=%d out=%q err=%q", args, code, stdout, stderr)
+		}
+	}
+	// Human subcommand help (non-JSON) returns 0 with subcommand content.
+	for _, tc := range []struct {
+		args []string
+		want []string
+	}{
+		{[]string{"init", "--help"}, []string{"init", "gofmt", "--apply"}},
+		{[]string{"check", "--help"}, []string{"check", "gofmt -l", "Exit codes"}},
+		{[]string{"update", "--help"}, []string{"update", "checksums"}},
+		{[]string{"help", "init"}, []string{"init", "gofmt"}},
+		{[]string{"help", "check"}, []string{"check", "Exit codes"}},
+		{[]string{"help", "update"}, []string{"update", "checksums"}},
+	} {
+		stdout, stderr, code := runTestBinary(t, bin, tc.args, home, env)
+		if code != 0 || stderr != "" {
+			t.Fatalf("%v human help wrong: code=%d err=%q out=%q", tc.args, code, stderr, stdout)
+		}
+		for _, w := range tc.want {
+			if !strings.Contains(stdout, w) {
+				t.Fatalf("%v human help missing %q: %s", tc.args, w, stdout)
+			}
+		}
+	}
+	// Notice rendering for no-change incremental check.
+	noticeText := "无增量变化，未执行任何检查（no incremental changes; no checks executed）；首次完整体检请运行 xmochi check --full"
+	rendered := renderCheck(core.CheckOutput{Schema: 1, Command: "check", Run: "r1", Status: "pass", Exit: 0, Reasons: []string{}, Notice: noticeText})
+	if !strings.Contains(rendered, "notice:") || !strings.Contains(rendered, "xmochi check --full") {
+		t.Fatalf("renderCheck should render no-increment notice: %s", rendered)
 	}
 }

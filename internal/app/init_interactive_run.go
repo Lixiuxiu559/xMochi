@@ -1,7 +1,6 @@
 package app
 
 import (
-	"bytes"
 	"fmt"
 	"io"
 	"path/filepath"
@@ -39,102 +38,158 @@ func (a *App) interactiveProjectID(root string, req InitRequest) (string, *core.
 	return base, nil
 }
 
-func printMissingInteractiveTools(out io.Writer, tools []string) {
-	fmt.Fprintf(out, "missing_tool: 未找到 %s\n", strings.Join(sortedUniqueStringsCopy(tools), ", "))
-	fmt.Fprintln(out, "下一步：安装 Go 工具链并确保 gofmt 可在 PATH 中执行（不会自动安装或下载），然后重新运行 xmochi init；未写入任何项目或授权文件，也未执行工具。")
+func initCanceled(cancel <-chan struct{}) bool {
+	if cancel == nil {
+		return false
+	}
+	select {
+	case <-cancel:
+		return true
+	default:
+		return false
+	}
 }
 
-// RunInitInteractive implements the plain-TTY onboarding flow. It is only
-// invoked when stdin/stdout are terminals, --json is absent, and neither
-// --preview nor --apply was requested; non-interactive callers keep using
-// RunInit unchanged.
+func (a *App) liveVerifyAllAuthChecks(root string, checks []interactiveAuthCheck) (string, string) {
+	for _, ac := range checks {
+		if ac.toolIdentity == nil && ac.missingToolCode == "" {
+			continue
+		}
+		// Old trust entries without stored ToolIdentity/InputBinding are
+		// validated against the identity observed during this review.
+		rc := &resolvedCheck{Argv: ac.chk.Argv, ToolIdentity: ac.toolIdentity, InputBinding: ac.inputBinding}
+		ce := &checkEntry{currentTool: ac.toolIdentity}
+		if code, next := a.verifyLiveToolAndBinding(root, ce, rc, ac.toolIdentity != nil); code != "" {
+			return code, next + "；检查 " + ac.chk.ID + " 的工具或输入与审阅内容不一致，请重新运行 xmochi init 审阅授权"
+		}
+	}
+	return "", ""
+}
+
+// RunInitInteractive implements the plain-TTY onboarding flow. Non-interactive
+// callers keep using RunInit unchanged.
 func (a *App) RunInitInteractive(req InitRequest, in io.Reader, out io.Writer) int {
 	root := a.b.Root()
+	if xe := a.recoverPendingInitTransaction(); xe != nil {
+		fmt.Fprintf(out, "%s: %s\n", xe.Code, xe.Message)
+		return 2
+	}
 	project, xe := a.interactiveProjectID(root, req)
 	if xe != nil {
 		fmt.Fprintf(out, "%s: %s\n", xe.Code, xe.Message)
 		return 2
 	}
-	snap, cx := a.b.CaptureWorkspace(root)
-	if cx != nil {
-		fmt.Fprintf(out, "%s: %s\n", cx.Code, cx.Message)
+	// Strictly static pre-confirmation scan: no Git, no external tools, no
+	// network, no cache/state/project writes.
+	staticSnap, sx := a.b.StaticWorkspaceSnapshot(root)
+	if sx != nil {
+		fmt.Fprintf(out, "%s: %s\n", sx.Code, sx.Message)
 		return 2
 	}
-	st, xe := a.buildInteractiveInitState(root, project, snap, nil)
+	st, xe := a.buildInteractiveInitState(root, project, staticSnap, nil)
 	if xe != nil {
 		fmt.Fprintf(out, "%s: %s\n", xe.Code, xe.Message)
 		return 2
 	}
-	if len(st.missingTools) > 0 {
-		printMissingInteractiveTools(out, st.missingTools)
+	if len(st.authChecks) > 0 && len(st.missingTools) > 0 {
+		return printMissingInteractiveTools(out, st.missingTools, st.authChecks)
+	}
+	if hasHardInitGaps(st.plan) {
+		a.printInteractiveInitState(st, out)
+		fmt.Fprintln(out, "\n存在配置身份/模块冲突，未写入任何项目或授权文件，也未执行工具；请先由维护者处理冲突后重试。")
 		return 2
 	}
-	if hasHardInitGaps(st.plan) || len(st.authChecks) == 0 {
-		a.printInteractiveInitState(st, out)
-		fmt.Fprintln(out, "\n没有可授权执行的受支持入口：未生成授权、未写入任何项目或授权文件、未执行工具。")
-		fmt.Fprintln(out, "请先补齐可运行入口或参考仓库中的说明书与示例（docs/usage.md、examples/quickstart.sh）：Go 项目可提供 go.mod 并安装 gofmt；其他生态可先配置受支持命令与 json-v1 报告。")
+	if len(st.authChecks) == 0 {
+		return a.runInteractiveSkeleton(req, in, out, root, project, st)
+	}
+	if initCanceled(req.Cancel) {
+		fmt.Fprintln(out, "canceled: 已取消；未写入任何项目或授权文件，也未执行工具。")
 		return 2
 	}
 	a.printInteractiveInitState(st, out)
 	fmt.Fprint(out, "\n确认写入配置并授权执行以上检查？[y/N] ")
-	ok, readErr := readYesNo(in)
+	ok, canceled, _ := readConfirmation(in, req.Cancel)
+	if canceled {
+		fmt.Fprintln(out, "canceled: 已取消；未写入任何项目或授权文件，也未执行工具。")
+		return 2
+	}
 	if !ok {
-		_ = readErr
 		fmt.Fprintln(out, "未确认（默认拒绝）：未写入任何项目或授权文件，也未执行工具。")
 		return 2
 	}
-
-	lockName := "init-" + core.DigestBytes([]byte(root))[:16]
-	unlock, lerr := a.b.AcquireLock(lockName)
+	unlock, lerr := a.acquireStateSessionLock()
 	if lerr != nil {
-		fmt.Fprintf(out, "%s: 无法获取项目初始化锁：%s\n未写入任何项目或授权文件。\n", errCode(lerr), lerr.Error())
+		fmt.Fprintf(out, "%s: %s\n未写入任何项目或授权文件。\n", lerr.Code, lerr.Message)
 		return 2
 	}
 	defer unlock()
-
-	snap2, cx := a.b.CaptureWorkspace(root)
-	if cx != nil {
-		fmt.Fprintf(out, "%s: %s\n未写入任何项目或授权文件。\n", cx.Code, cx.Message)
+	if xe := a.recoverPendingInitTransactionLocked(); xe != nil {
+		fmt.Fprintf(out, "%s: %s\n未写入任何项目或授权文件。\n", xe.Code, xe.Message)
 		return 2
 	}
-	st2, xe := a.buildInteractiveInitState(root, project, snap2, nil)
+	if initCanceled(req.Cancel) {
+		fmt.Fprintln(out, "canceled: 已取消；未写入任何项目或授权文件，也未执行工具。")
+		return 2
+	}
+	static2, sx := a.b.StaticWorkspaceSnapshot(root)
+	if sx != nil {
+		fmt.Fprintf(out, "%s: %s\n未写入任何项目或授权文件。\n", sx.Code, sx.Message)
+		return 2
+	}
+	st2, xe := a.buildInteractiveInitState(root, project, static2, nil)
 	if xe != nil {
 		fmt.Fprintf(out, "%s: %s\n未写入任何项目或授权文件。\n", xe.Code, xe.Message)
 		return 2
 	}
 	if st2.preStateDigest != st.preStateDigest {
-		fmt.Fprintln(out, "plan_mismatch: 配置、授权状态或工作区内容在确认前发生变化；未写入任何项目或授权文件，请重新运行 xmochi init。")
+		fmt.Fprintln(out, "plan_mismatch: 配置、授权状态、工作区内容/模式、工具身份或输入在确认前发生变化；未写入任何项目或授权文件，请重新运行 xmochi init。")
 		return 2
 	}
 	if len(st2.missingTools) > 0 {
-		printMissingInteractiveTools(out, st2.missingTools)
+		return printMissingInteractiveTools(out, st2.missingTools, st2.authChecks)
+	}
+	if len(st2.authChecks) == 0 {
+		fmt.Fprintln(out, "plan_mismatch: 审阅后已无可授权检查；未写入任何项目或授权文件，请重新运行 xmochi init。")
 		return 2
 	}
 	if st2.needsProbe {
+		execSnap, cx := a.b.CaptureWorkspace(root)
+		if cx != nil {
+			fmt.Fprintf(out, "%s: %s\n未写入任何项目或授权文件。\n", cx.Code, cx.Message)
+			return 2
+		}
 		probed := map[string]string{}
 		for _, ac := range st2.authChecks {
 			if !ac.needsProbe {
 				continue
 			}
-			tool, px := a.probeExistingJSONCheck(st2, ac)
+			if initCanceled(req.Cancel) {
+				fmt.Fprintln(out, "canceled: 已取消；探测已回收，未写入任何项目或授权文件。")
+				return 2
+			}
+			tool, px := a.probeExistingJSONCheck(st2, ac, execSnap, req.Cancel)
 			if px != nil {
 				fmt.Fprintf(out, "%s: %s\n未写入任何项目或授权文件。\n", px.Code, px.Message)
 				return 2
 			}
 			probed[ac.chk.ID] = tool
 		}
-		snap3, cx3 := a.b.CaptureWorkspace(root)
-		if cx3 != nil {
-			fmt.Fprintf(out, "%s: %s\n未写入任何项目或授权文件。\n", cx3.Code, cx3.Message)
+		if initCanceled(req.Cancel) {
+			fmt.Fprintln(out, "canceled: 已取消；探测已回收，未写入任何项目或授权文件。")
 			return 2
 		}
-		st3, xe := a.buildInteractiveInitState(root, project, snap3, probed)
+		static3, sx := a.b.StaticWorkspaceSnapshot(root)
+		if sx != nil {
+			fmt.Fprintf(out, "%s: %s\n未写入任何项目或授权文件。\n", sx.Code, sx.Message)
+			return 2
+		}
+		st3, xe := a.buildInteractiveInitState(root, project, static3, probed)
 		if xe != nil {
 			fmt.Fprintf(out, "%s: %s\n未写入任何项目或授权文件。\n", xe.Code, xe.Message)
 			return 2
 		}
 		if st3.preStateDigest != st.preStateDigest {
-			fmt.Fprintln(out, "plan_mismatch: 授权状态或工作区内容在验证后发生变化；未写入任何项目或授权文件，请重新运行 xmochi init。")
+			fmt.Fprintln(out, "plan_mismatch: 探测期间配置、授权状态、工作区内容/模式、工具身份或输入发生变化；未写入任何项目或授权文件，请重新运行 xmochi init。")
 			return 2
 		}
 		st2 = st3
@@ -143,7 +198,17 @@ func (a *App) RunInitInteractive(req InitRequest, in io.Reader, out io.Writer) i
 		fmt.Fprintln(out, "state_error: 既有 json-v1 检查未能绑定 tool 标识；未写入任何项目或授权文件。")
 		return 2
 	}
-	if xe := a.commitInteractiveInit(st2); xe != nil {
+	if code, next := a.liveVerifyAllAuthChecks(root, st2.authChecks); code != "" {
+		fmt.Fprintf(out, "%s: %s\n未写入任何项目或授权文件。\n", code, next)
+		return 2
+	}
+	if initCanceled(req.Cancel) {
+		fmt.Fprintln(out, "canceled: 已取消；未写入任何项目或授权文件，也未执行工具。")
+		return 2
+	}
+	// From here the transaction completes or fully rolls back before exit;
+	// signals are not checked inside commit.
+	if xe := a.commitInteractiveInit(st2, true); xe != nil {
 		fmt.Fprintf(out, "%s: %s\n", xe.Code, xe.Message)
 		return 2
 	}
@@ -187,167 +252,64 @@ func (a *App) RunInitInteractive(req InitRequest, in io.Reader, out io.Writer) i
 	return 0
 }
 
-func (a *App) verifyInteractiveAuthorization(st *interactiveInitState) *core.Error {
-	cfgNow, _, present, err := a.b.ReadConfig(st.root)
-	if err != nil {
-		return core.NewError("write_failed", "写入后无法读取项目配置："+err.Error())
+func (a *App) runInteractiveSkeleton(req InitRequest, in io.Reader, out io.Writer, root, project string, st *interactiveInitState) int {
+	if initCanceled(req.Cancel) {
+		fmt.Fprintln(out, "canceled: 已取消；未写入任何项目或授权文件，也未执行工具。")
+		return 2
 	}
-	if !present {
-		return core.NewError("write_failed", "写入后项目配置缺失")
+	a.printInteractiveInitState(st, out)
+	fmt.Fprintln(out, "\n当前没有可授权执行的内置受支持入口（自定义业务规则/脚本需要可编辑骨架）。")
+	fmt.Fprint(out, "是否仅生成可编辑项目配置骨架（不执行工具、不生成 trust/registry、不授权）？[y/N] ")
+	ok, canceled, _ := readConfirmation(in, req.Cancel)
+	if canceled {
+		fmt.Fprintln(out, "canceled: 已取消；未写入任何项目或授权文件，也未执行工具。")
+		return 2
 	}
-	norm, merr := marshalConfigApp(cfgNow)
-	if merr != nil || !bytes.Equal(norm, st.plan.desiredBytes) {
-		return core.NewError("write_failed", "写入后项目配置与计划不一致")
-	}
-	trustNow, _, trPresent, terr := a.b.ReadTrust()
-	if terr != nil || !trPresent || trustNow == nil {
-		return core.NewError("write_failed", "写入后无法读取 trust.json")
-	}
-	tp, ok := trustNow.Projects[st.project]
 	if !ok {
-		return core.NewError("write_failed", "写入后 trust.json 缺少项目条目")
+		fmt.Fprintln(out, "未确认（默认拒绝）：未写入任何项目或授权文件，也未执行工具。")
+		return 2
 	}
-	if canonicalPath(tp.Root) != canonicalPath(st.root) {
-		return core.NewError("write_failed", "写入后 trust.json 项目根路径不一致")
+	unlock, lerr := a.acquireStateSessionLock()
+	if lerr != nil {
+		fmt.Fprintf(out, "%s: %s\n未写入任何项目或授权文件。\n", lerr.Code, lerr.Message)
+		return 2
 	}
-	checkByID := map[string]core.Check{}
-	for _, chk := range cfgNow.Checks {
-		checkByID[chk.ID] = chk
+	defer unlock()
+	if xe := a.recoverPendingInitTransactionLocked(); xe != nil {
+		fmt.Fprintf(out, "%s: %s\n未写入任何项目或授权文件。\n", xe.Code, xe.Message)
+		return 2
 	}
-	for _, ac := range st.authChecks {
-		chk, ok := checkByID[ac.chk.ID]
-		if !ok {
-			return core.NewError("write_failed", "写入后配置缺少检查 "+ac.chk.ID)
-		}
-		rc := resolveCheckPolicy(st.root, cfgNow, &tp, chk, st.snap)
-		if rc.AuthCode != "" || !rc.HasTrusted {
-			reason := rc.AuthCode
-			if reason == "" {
-				reason = "untrusted_command"
-			}
-			return core.NewError("write_failed", "写入后检查 "+ac.chk.ID+" 未通过授权校验（"+reason+"）")
-		}
+	if initCanceled(req.Cancel) {
+		fmt.Fprintln(out, "canceled: 已取消；未写入任何项目或授权文件，也未执行工具。")
+		return 2
 	}
-	if st.desiredReg != nil {
-		reg, _, regPresent, rerr := a.b.ReadTrustedRegistration(st.project, tp.Producer)
-		if rerr != nil || !regPresent || reg == nil {
-			return core.NewError("write_failed", "写入后无法读取生产者登记")
-		}
-		if !reg.Enabled || reg.Project != st.project || reg.Producer != tp.Producer || reg.Profile != tp.Profile {
-			return core.NewError("write_failed", "写入后生产者登记身份/启用状态/ profile 不一致")
-		}
-		if reg.MaxAgeSeconds <= 0 || reg.Generation <= 0 {
-			return core.NewError("write_failed", "写入后生产者登记 generation/ maxAgeSeconds 无效")
-		}
-		allowed := map[string]bool{}
-		for _, id := range reg.Checks {
-			allowed[id] = true
-		}
-		for _, ac := range st.authChecks {
-			if !allowed[ac.chk.ID] {
-				return core.NewError("write_failed", "写入后生产者登记未包含检查 "+ac.chk.ID)
-			}
-		}
+	static2, sx := a.b.StaticWorkspaceSnapshot(root)
+	if sx != nil {
+		fmt.Fprintf(out, "%s: %s\n未写入任何项目或授权文件。\n", sx.Code, sx.Message)
+		return 2
 	}
-	return nil
-}
-
-type interactiveUndo struct {
-	isConfig bool
-	rel      string
-	existed  bool
-	raw      []byte
-	created  []string
-}
-
-func (a *App) commitInteractiveInit(st *interactiveInitState) *core.Error {
-	if !st.writeConfig && !st.writeTrust && !st.writeReg {
-		return a.verifyInteractiveAuthorization(st)
+	st2, xe := a.buildInteractiveInitState(root, project, static2, nil)
+	if xe != nil {
+		fmt.Fprintf(out, "%s: %s\n未写入任何项目或授权文件。\n", xe.Code, xe.Message)
+		return 2
 	}
-	var undos []interactiveUndo
-	rollback := func() error {
-		var firstErr error
-		for i := len(undos) - 1; i >= 0; i-- {
-			u := undos[i]
-			var err error
-			if u.isConfig {
-				if u.existed {
-					_, err = a.b.WriteProjectFile(st.root, u.rel, u.raw, 0o644)
-				} else {
-					err = a.b.RemoveWorkspaceFile(st.root, u.rel)
-					a.b.RemoveEmptyDirs(u.created)
-				}
-			} else {
-				if u.existed {
-					_, err = a.b.WriteStateFile(u.rel, u.raw, 0o600)
-				} else {
-					err = a.b.RemoveStateFile(u.rel)
-					a.b.RemoveEmptyDirs(u.created)
-				}
-			}
-			if err != nil && firstErr == nil {
-				firstErr = err
-			}
-		}
-		return firstErr
+	if st2.preStateDigest != st.preStateDigest {
+		fmt.Fprintln(out, "plan_mismatch: 配置、授权状态、工作区内容/模式或工具身份在确认前发生变化；未写入任何项目或授权文件，请重新运行 xmochi init。")
+		return 2
 	}
-	failWrite := func(code, msg string) *core.Error {
-		rbErr := rollback()
-		if rbErr != nil {
-			return core.NewError("rollback_failed", msg+"；回滚失败："+rbErr.Error())
-		}
-		return core.NewError(code, msg+"；已回滚到写入前状态")
+	if len(st2.authChecks) > 0 {
+		fmt.Fprintln(out, "plan_mismatch: 审阅后出现新的可授权入口；未写入任何项目或授权文件，请重新运行 xmochi init。")
+		return 2
 	}
-	hook := func(label string) error {
-		if initInteractiveWriteHook != nil {
-			return initInteractiveWriteHook(label)
-		}
-		return nil
+	if xe := a.commitInteractiveInit(st2, false); xe != nil {
+		fmt.Fprintf(out, "%s: %s\n", xe.Code, xe.Message)
+		return 2
 	}
-	configRel := ".xmochi/project.json"
-	if st.writeConfig {
-		if err := hook(configRel); err != nil {
-			return core.NewError("write_failed", "写入 .xmochi/project.json 失败："+err.Error())
-		}
-		created, werr := a.b.WriteProjectFile(st.root, configRel, st.plan.desiredBytes, 0o644)
-		if werr != nil {
-			a.b.RemoveEmptyDirs(created)
-			return core.NewError("write_failed", "写入 .xmochi/project.json 失败："+werr.Error())
-		}
-		undos = append(undos, interactiveUndo{isConfig: true, rel: configRel, existed: st.cfgPres, raw: st.cfgRaw, created: created})
+	if st2.writeConfig {
+		fmt.Fprintf(out, "\n已写入可编辑骨架: %s\n", filepath.Join(canonicalPath(st2.root), ".xmochi", "project.json"))
+	} else {
+		fmt.Fprintln(out, "\n可编辑骨架已存在且内容一致，未改写文件。")
 	}
-	if st.writeReg {
-		if st.regRel == "" || len(st.regBytes) == 0 {
-			return failWrite("write_failed", "登记写入计划缺失")
-		}
-		if err := hook(st.regRel); err != nil {
-			return failWrite("write_failed", "写入生产者登记失败："+err.Error())
-		}
-		created, werr := a.b.WriteStateFile(st.regRel, st.regBytes, 0o600)
-		if werr != nil {
-			return failWrite("write_failed", "写入生产者登记失败："+werr.Error())
-		}
-		undos = append(undos, interactiveUndo{rel: st.regRel, existed: st.regPres, raw: st.regRaw, created: created})
-	}
-	if st.writeTrust {
-		if len(st.trustBytes) == 0 {
-			return failWrite("write_failed", "信任写入计划缺失")
-		}
-		if err := hook("trust.json"); err != nil {
-			return failWrite("write_failed", "写入 trust.json 失败："+err.Error())
-		}
-		created, werr := a.b.WriteStateFile("trust.json", st.trustBytes, 0o600)
-		if werr != nil {
-			return failWrite("write_failed", "写入 trust.json 失败："+werr.Error())
-		}
-		undos = append(undos, interactiveUndo{rel: "trust.json", existed: st.trPres, raw: st.trRaw, created: created})
-	}
-	if xe := a.verifyInteractiveAuthorization(st); xe != nil {
-		rbErr := rollback()
-		if rbErr != nil {
-			return core.NewError("rollback_failed", "写入后校验失败："+xe.Message+"；回滚失败："+rbErr.Error())
-		}
-		return core.NewError("write_failed", "写入后校验失败，已回滚："+xe.Message)
-	}
-	return nil
+	fmt.Fprintln(out, "尚未就绪：请补齐自定义配置/规则/脚本后重新运行 xmochi init 认可授权；未生成 trust/registry，也未执行工具。")
+	return 2
 }

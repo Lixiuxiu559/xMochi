@@ -115,6 +115,16 @@ func fileSnapshotMode(rel string, fi os.FileInfo) string {
 	return "100644"
 }
 
+func fileSystemIdentity(fi os.FileInfo) (string, string) {
+	if fi == nil {
+		return "", ""
+	}
+	if st, ok := fi.Sys().(*syscall.Stat_t); ok {
+		return fmt.Sprintf("%d", st.Dev), fmt.Sprintf("%d", st.Ino)
+	}
+	return "", ""
+}
+
 func directoryIdentityKey(_ string, fi os.FileInfo) string {
 	if fi == nil {
 		return ""

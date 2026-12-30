@@ -2,6 +2,7 @@ package app
 
 import (
 	"bytes"
+	"encoding/json"
 	"io"
 	"os"
 	"path/filepath"
@@ -141,23 +142,33 @@ func TestInteractivePreservesOtherTrustAndRollsBackExisting(t *testing.T) {
 	writeTestFile(t, filepath.Join(root, "go.mod"), "module example.com/pres\n\ngo 1.24\n", 0o644)
 	writeTestFile(t, filepath.Join(root, "main.go"), "package main\n\nfunc main() {}\n", 0o644)
 	a, env := newInteractiveTestApp(t, root)
-	writeTestFile(t, filepath.Join(env.StateDir, "trust.json"), `{
-  "schema": 1,
-  "projects": {
-    "other": {
-      "root": "/abs/other",
-      "producer": "p2",
-      "profile": "other-v1",
-      "identityVersion": "2",
-      "baselinePath": "/abs/base.json",
-      "historyCommits": ["0123456789abcdef0123456789abcdef01234567"],
-      "checks": {
-        "lint": {"argv": ["lint"], "tool": "lint@1", "adapter": "json@1", "ruleDigest": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}
-      }
-    }
-  }
-}
-`, 0o600)
+	otherRoot := filepath.Join(t.TempDir(), "other")
+	if err := os.MkdirAll(otherRoot, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	otherRoot, err := filepath.EvalSymlinks(otherRoot)
+	if err != nil {
+		t.Fatal(err)
+	}
+	baselinePath := filepath.Join(t.TempDir(), "base.json")
+	trustDoc := map[string]any{
+		"schema": 1,
+		"projects": map[string]any{
+			"other": map[string]any{
+				"root": otherRoot, "producer": "p2", "profile": "other-v1", "identityVersion": "2",
+				"baselinePath":   baselinePath,
+				"historyCommits": []string{"0123456789abcdef0123456789abcdef01234567"},
+				"checks": map[string]any{
+					"lint": map[string]any{"argv": []string{"lint"}, "tool": "lint@1", "adapter": "json@1", "ruleDigest": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"},
+				},
+			},
+		},
+	}
+	trustJSON, merr := json.MarshalIndent(trustDoc, "", "  ")
+	if merr != nil {
+		t.Fatal(merr)
+	}
+	writeTestFile(t, filepath.Join(env.StateDir, "trust.json"), string(trustJSON)+"\n", 0o600)
 	oldTrust, _ := os.ReadFile(filepath.Join(env.StateDir, "trust.json"))
 	t.Cleanup(func() { initInteractiveWriteHook = nil })
 	initInteractiveWriteHook = func(rel string) error {
@@ -192,8 +203,8 @@ func TestInteractivePreservesOtherTrustAndRollsBackExisting(t *testing.T) {
 		t.Fatal(xe)
 	}
 	other, ok := tf.Projects["other"]
-	if !ok || other.Root != "/abs/other" || other.Producer != "p2" || other.Profile != "other-v1" ||
-		other.IdentityVersion != "2" || other.BaselinePath != "/abs/base.json" ||
+	if !ok || other.Root != otherRoot || other.Producer != "p2" || other.Profile != "other-v1" ||
+		other.IdentityVersion != "2" || other.BaselinePath != baselinePath ||
 		len(other.HistoryCommits) != 1 || other.HistoryCommits[0] != "0123456789abcdef0123456789abcdef01234567" ||
 		other.Checks["lint"].Tool != "lint@1" {
 		t.Fatalf("other project trust was not preserved: %+v", other)
