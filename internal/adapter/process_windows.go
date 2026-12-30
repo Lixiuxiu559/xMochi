@@ -27,6 +27,10 @@ const (
 	jobObjectBasicAccount = 1
 	jobObjectExtendedInfo = 9
 	jobLimitKillOnClose   = 0x00002000
+
+	// jobExitAccountingGrace bounds only the known Windows transient where a
+	// completed direct child is still reflected in Job accounting.
+	jobExitAccountingGrace = 100 * time.Millisecond
 )
 
 var (
@@ -451,16 +455,63 @@ func (p *windowsProcessTree) SignalKill() {
 	}
 }
 
-func (p *windowsProcessTree) HasLiveMembers() bool {
-	if p.closed {
+type jobMemberState uint8
+
+const (
+	jobMembersNone jobMemberState = iota
+	jobMembersDirectExitedTransient
+	jobMembersLive
+)
+
+func classifyJobMembers(ok bool, total, active uint32) jobMemberState {
+	if !ok {
+		// Treat an unavailable Job query as live: inability to verify must not
+		// silently pass the process boundary.
+		return jobMembersLive
+	}
+	if active == 0 {
+		return jobMembersNone
+	}
+	if total == 1 && active == 1 {
+		return jobMembersDirectExitedTransient
+	}
+	return jobMembersLive
+}
+
+type jobAccountingQuery func() (ok bool, total, active uint32)
+type jobEmptyWaiter func(time.Duration) bool
+
+func liveMembersAfterDirectWait(query jobAccountingQuery, waitEmpty jobEmptyWaiter) bool {
+	ok, total, active := query()
+	switch classifyJobMembers(ok, total, active) {
+	case jobMembersNone:
 		return false
+	case jobMembersDirectExitedTransient:
+		return !waitEmpty(jobExitAccountingGrace)
+	default:
+		return true
+	}
+}
+
+func (p *windowsProcessTree) jobAccounting() (bool, uint32, uint32) {
+	if p.closed || p.job == 0 {
+		return true, 0, 0
 	}
 	var acct jobBasicAccountingInformation
 	r1, _, _ := procQueryInformationJob.Call(uintptr(p.job), jobObjectBasicAccount, uintptr(unsafe.Pointer(&acct)), unsafe.Sizeof(acct), 0)
 	if r1 == 0 {
-		return false
+		return false, 0, 0
 	}
-	return acct.ActiveProcesses > 0
+	return true, acct.TotalProcesses, acct.ActiveProcesses
+}
+
+func (p *windowsProcessTree) HasLiveMembers() bool {
+	ok, total, active := p.jobAccounting()
+	return classifyJobMembers(ok, total, active) != jobMembersNone
+}
+
+func (p *windowsProcessTree) HasLiveMembersAfterWait() bool {
+	return liveMembersAfterDirectWait(p.jobAccounting, p.WaitEmpty)
 }
 
 func (p *windowsProcessTree) WaitEmpty(d time.Duration) bool {

@@ -7,6 +7,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 )
 
 func runPlatformHelperMode(mode string, rest []string) (bool, int) {
@@ -60,6 +61,110 @@ func TestResolveExecutableWindowsRelativeAndDriveRules(t *testing.T) {
 	}
 	if _, reason := resolveExecutable(root, `tools\script.cmd`); reason != "unsupported executable type" {
 		t.Fatalf("cmd file should be unsupported, got %q", reason)
+	}
+}
+
+func TestClassifyJobMembersPostWaitStates(t *testing.T) {
+	cases := []struct {
+		name   string
+		ok     bool
+		total  uint32
+		active uint32
+		want   jobMemberState
+	}{
+		{"normal empty after direct exit", true, 1, 0, jobMembersNone},
+		{"all exited with history", true, 2, 0, jobMembersNone},
+		{"direct child accounting transient", true, 1, 1, jobMembersDirectExitedTransient},
+		{"real descendant risk", true, 2, 1, jobMembersLive},
+		{"active exceeds direct child", true, 1, 2, jobMembersLive},
+		{"inconsistent total zero", true, 0, 1, jobMembersLive},
+		{"query failure conservative", false, 0, 0, jobMembersLive},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := classifyJobMembers(tc.ok, tc.total, tc.active); got != tc.want {
+				t.Fatalf("classifyJobMembers(%v, %d, %d) = %v, want %v", tc.ok, tc.total, tc.active, got, tc.want)
+			}
+		})
+	}
+}
+
+func TestLiveMembersAfterDirectWaitTransientSettles(t *testing.T) {
+	if jobExitAccountingGrace <= 0 || jobExitAccountingGrace > 100*time.Millisecond {
+		t.Fatalf("job exit accounting grace out of bounds: %v", jobExitAccountingGrace)
+	}
+	queryCalls := 0
+	waitCalls := 0
+	var waited time.Duration
+	leak := liveMembersAfterDirectWait(
+		func() (bool, uint32, uint32) {
+			queryCalls++
+			return true, 1, 1
+		},
+		func(d time.Duration) bool {
+			waitCalls++
+			waited = d
+			return true
+		},
+	)
+	if leak {
+		t.Fatal("settled direct-child accounting transient must not report a leak")
+	}
+	if queryCalls != 1 || waitCalls != 1 || waited != jobExitAccountingGrace {
+		t.Fatalf("queries=%d waits=%d grace=%v, want 1/1/%v", queryCalls, waitCalls, waited, jobExitAccountingGrace)
+	}
+}
+
+func TestLiveMembersAfterDirectWaitConservativeAndNoWaitCases(t *testing.T) {
+	cases := []struct {
+		name          string
+		ok            bool
+		total         uint32
+		active        uint32
+		waitResult    bool
+		wantLeak      bool
+		wantWaitCalls int
+	}{
+		{"real descendant risk is not settled", true, 2, 1, true, true, 0},
+		{"query failure is conservative", false, 0, 0, true, true, 0},
+		{"window ends still active", true, 1, 1, false, true, 1},
+		{"normal child exit has no wait", true, 1, 0, true, false, 0},
+		{"all exited history has no wait", true, 2, 0, true, false, 0},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			queryCalls := 0
+			waitCalls := 0
+			leak := liveMembersAfterDirectWait(
+				func() (bool, uint32, uint32) {
+					queryCalls++
+					return tc.ok, tc.total, tc.active
+				},
+				func(d time.Duration) bool {
+					waitCalls++
+					if d != jobExitAccountingGrace {
+						t.Fatalf("grace=%v, want %v", d, jobExitAccountingGrace)
+					}
+					return tc.waitResult
+				},
+			)
+			if leak != tc.wantLeak || queryCalls != 1 || waitCalls != tc.wantWaitCalls {
+				t.Fatalf("leak=%v queries=%d waits=%d, want %v/1/%d", leak, queryCalls, waitCalls, tc.wantLeak, tc.wantWaitCalls)
+			}
+		})
+	}
+}
+
+func TestLiveMembersAfterDirectWaitNormalPathSkipsWait(t *testing.T) {
+	leak := liveMembersAfterDirectWait(
+		func() (bool, uint32, uint32) { return true, 1, 0 },
+		func(time.Duration) bool {
+			t.Fatal("waitEmpty must not be called when Job accounting is already empty")
+			return false
+		},
+	)
+	if leak {
+		t.Fatal("empty Job accounting must not report a leak")
 	}
 }
 

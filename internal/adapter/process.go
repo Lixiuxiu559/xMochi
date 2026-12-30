@@ -65,6 +65,17 @@ type managedProcess interface {
 	Close()
 }
 
+type postWaitProcess interface {
+	HasLiveMembersAfterWait() bool
+}
+
+func hasLiveMembersAfterWait(proc managedProcess) bool {
+	if p, ok := proc.(postWaitProcess); ok {
+		return p.HasLiveMembersAfterWait()
+	}
+	return proc.HasLiveMembers()
+}
+
 // RunProcess executes a native check inside a clean process boundary with
 // capped streams, an isolated process tree and bounded cleanup.
 func RunProcess(spec ExecSpec) ExecResult {
@@ -213,8 +224,10 @@ func RunProcess(spec ExecSpec) ExecResult {
 	}
 
 	// Collect stream results; descendants that released the direct child while
-	// keeping the pipes open are treated as an abnormal process boundary.
-	if !res.TimedOut && !res.Canceled && !res.OutputLimit && proc.HasLiveMembers() {
+	// keeping the pipes open are treated as an abnormal process boundary. On
+	// Windows, Job accounting can briefly retain the already-waited direct child;
+	// the optional post-wait check settles only that exact transient.
+	if !res.TimedOut && !res.Canceled && !res.OutputLimit && hasLiveMembersAfterWait(proc) {
 		res.ProcessLeak = true
 		proc.SignalKill()
 	}
