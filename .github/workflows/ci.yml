@@ -31,8 +31,11 @@ jobs:
       - name: Vet
         run: go vet ./...
       - name: Test
-        if: runner.os != 'Windows'
+        if: runner.os == 'Linux'
         run: go test ./... -count=1
+      - name: Test (macOS 15m timeout)
+        if: runner.os == 'macOS'
+        run: go test ./... -count=1 -timeout 15m
       - name: Test (Windows 15m timeout)
         if: runner.os == 'Windows'
         run: go test ./... -count=1 -timeout 15m

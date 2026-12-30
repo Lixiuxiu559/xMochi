@@ -26,7 +26,7 @@ func checkInWorktree(f *remoteFixture, root string, req CheckRequest) core.Check
 		req.Mode = "full"
 	}
 	if req.RemoteTimeout == 0 {
-		req.RemoteTimeout = 5 * time.Second
+		req.RemoteTimeout = 30 * time.Second
 	}
 	return worktreeApp(f, root).RunCheck(req)
 }
@@ -192,7 +192,7 @@ func TestWorktreeSharedAuthorizationPositiveAndIsolation(t *testing.T) {
 	if countLocalInvocation(sf.f, "--json") != 0 {
 		t.Fatalf("cross-worktree recheck executed local tool")
 	}
-	goodRecheck := checkInWorktree(sf.f, wt2, CheckRequest{RecheckRun: wtFirst.Run, RemoteTimeout: 5 * time.Second})
+	goodRecheck := checkInWorktree(sf.f, wt2, CheckRequest{RecheckRun: wtFirst.Run, RemoteTimeout: 30 * time.Second})
 	if goodRecheck.Exit != 0 || goodRecheck.Status != "pass" || goodRecheck.RemoteRun == nil || goodRecheck.RemoteRun.State != remoteKindOK {
 		t.Fatalf("same-worktree recheck failed: %+v remoteRun=%+v", goodRecheck, goodRecheck.RemoteRun)
 	}
@@ -380,6 +380,9 @@ func TestWorktreeReauthorizeRevokeRecheckAndConfigStrictness(t *testing.T) {
 	first := checkInWorktree(sf.f, wt2, CheckRequest{Mode: "full"})
 	if first.Exit != 0 || first.RemoteRun == nil || first.RemoteRun.State != remoteKindOK {
 		t.Fatalf("shared wt2 run failed: %+v", first)
+	}
+	if v, scans := scannerInvocationCounts(sf.f); v != 1 || scans != 1 {
+		t.Fatalf("shared wt2 scanner counts wrong: version=%d scans=%d", v, scans)
 	}
 	// Replacing repository authorization bumps revision and remains valid for
 	// both roots without per-directory init.

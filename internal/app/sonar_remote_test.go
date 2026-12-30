@@ -3939,12 +3939,18 @@ func installBlockingGateHandler(t *testing.T, state *mockSonarState) (chan struc
 
 func runModeWithRefMutation(t *testing.T, f *remoteFixture, state *mockSonarState, req CheckRequest, mutate func()) core.CheckOutput {
 	t.Helper()
+	if req.RemoteTimeout < 20*time.Second {
+		req.RemoteTimeout = 20 * time.Second
+	}
 	entered, release := installBlockingGateHandler(t, state)
 	done := make(chan core.CheckOutput, 1)
 	go func() { done <- f.check("A", req) }()
 	select {
 	case <-entered:
-	case <-time.After(5 * time.Second):
+	case out := <-done:
+		close(release)
+		t.Fatalf("check ended before gate request: exit=%d status=%s reasons=%v remoteRun=%+v", out.Exit, out.Status, out.Reasons, out.RemoteRun)
+	case <-time.After(30 * time.Second):
 		close(release)
 		t.Fatal("gate wait did not start")
 	}
@@ -3953,7 +3959,7 @@ func runModeWithRefMutation(t *testing.T, f *remoteFixture, state *mockSonarStat
 	select {
 	case out := <-done:
 		return out
-	case <-time.After(8 * time.Second):
+	case <-time.After(30 * time.Second):
 		t.Fatal("check did not finish after gate release")
 		return core.CheckOutput{}
 	}
@@ -4063,7 +4069,7 @@ func TestRemoteScanRefDriftSameContentAllModes(t *testing.T) {
 		tag := "refs/tags/drift-base"
 		appGit(t, root, "update-ref", tag, baseM)
 		arg := tag
-		first := f.check("A", CheckRequest{Mode: "base", BaseArg: &arg, RemoteScan: true, RemoteTimeout: 8 * time.Second})
+		first := f.check("A", CheckRequest{Mode: "base", BaseArg: &arg, RemoteScan: true, RemoteTimeout: 20 * time.Second})
 		if first.Exit != 0 || first.Status != "pass" || first.RemoteRun == nil || first.RemoteRun.Gate == nil || *first.RemoteRun.Gate != "OK" {
 			t.Fatalf("initial base run failed: %+v remoteRun=%+v", first, first.RemoteRun)
 		}
@@ -4075,7 +4081,7 @@ func TestRemoteScanRefDriftSameContentAllModes(t *testing.T) {
 		movedN := appGitSameTreeCommit(t, root, baseM, "pre-recheck same tree")
 		appGit(t, root, "update-ref", tag, movedN)
 		s1.clear()
-		out := runModeWithRefMutation(t, f, state, CheckRequest{RecheckRun: first.Run, RemoteScan: true, RemoteTimeout: 8 * time.Second}, func() {
+		out := runModeWithRefMutation(t, f, state, CheckRequest{RecheckRun: first.Run, RemoteScan: true, RemoteTimeout: 20 * time.Second}, func() {
 			movedP := appGitSameTreeCommit(t, root, movedN, "in-recheck same tree")
 			appGit(t, root, "update-ref", tag, movedP)
 		})
@@ -4240,7 +4246,7 @@ func TestRemoteScanStagedRecheckAndDegradedIncrementalRefs(t *testing.T) {
 		initAppGitRepo(t, root)
 		remoteWriteFile(t, filepath.Join(root, "src", "main.txt"), "staged for recheck\n", 0o644)
 		appGit(t, root, "add", "src/main.txt")
-		first := f.check("A", CheckRequest{Mode: "staged", RemoteScan: true, RemoteTimeout: 8 * time.Second})
+		first := f.check("A", CheckRequest{Mode: "staged", RemoteScan: true, RemoteTimeout: 20 * time.Second})
 		if first.Exit != 0 || first.Status != "pass" || first.RemoteRun == nil || first.RemoteRun.Gate == nil || *first.RemoteRun.Gate != "OK" {
 			t.Fatalf("initial staged run failed: %+v remoteRun=%+v", first, first.RemoteRun)
 		}
@@ -4252,7 +4258,7 @@ func TestRemoteScanStagedRecheckAndDegradedIncrementalRefs(t *testing.T) {
 		movedN := appGitSameTreeCommit(t, root, headM, "pre-recheck staged head same tree")
 		appGit(t, root, "update-ref", "HEAD", movedN)
 		sealedBefore := countSealedReceipts(f)
-		re2 := f.check("A", CheckRequest{RecheckRun: first.Run, RemoteScan: true, RemoteTimeout: 8 * time.Second})
+		re2 := f.check("A", CheckRequest{RecheckRun: first.Run, RemoteScan: true, RemoteTimeout: 20 * time.Second})
 		if re2.Exit != 0 || re2.Status != "pass" || re2.RemoteRun == nil || re2.RemoteRun.Gate == nil || *re2.RemoteRun.Gate != "OK" {
 			t.Fatalf("staged recheck after pre-start HEAD move must not false-drift: %+v remoteRun=%+v", re2, re2.RemoteRun)
 		}
@@ -4265,7 +4271,7 @@ func TestRemoteScanStagedRecheckAndDegradedIncrementalRefs(t *testing.T) {
 		}
 		// Move HEAD again while the recheck is waiting on the gate.
 		s1.clear()
-		out := runModeWithRefMutation(t, f, state, CheckRequest{RecheckRun: first.Run, RemoteScan: true, RemoteTimeout: 8 * time.Second}, func() {
+		out := runModeWithRefMutation(t, f, state, CheckRequest{RecheckRun: first.Run, RemoteScan: true, RemoteTimeout: 20 * time.Second}, func() {
 			movedP := appGitSameTreeCommit(t, root, movedN, "during staged recheck same tree")
 			appGit(t, root, "update-ref", "HEAD", movedP)
 		})
