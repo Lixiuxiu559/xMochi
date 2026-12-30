@@ -2085,15 +2085,62 @@ func TestRemoteScanTaskAndGateValidation(t *testing.T) {
 		reset()
 		state.addTask("task-pending-forever", mockTaskSpec{ComponentKey: "a", SubmitLogin: "user-a", AnalysisID: "an-never", Statuses: []string{"PENDING"}})
 		setTaskID("task-pending-forever")
+		startedFile := filepath.Join(f.base, "task-timeout-forever-started")
+		_ = os.Remove(startedFile)
+		f.setScannerConfig(remoteFixtureConfig{ScanStartedFile: startedFile})
+		// Simulate a slower preflight response: the old 400ms shared budget
+		// would expire here, while the bounded task poll must still be reached
+		// and timeout only after the single scan and real PENDING CE request.
+		var delayOnce sync.Once
+		state.mu.Lock()
+		state.systemHandler = func(w http.ResponseWriter, r *http.Request) bool {
+			delayOnce.Do(func() { time.Sleep(500 * time.Millisecond) })
+			return false
+		}
+		state.mu.Unlock()
+		defer func() {
+			state.mu.Lock()
+			state.systemHandler = nil
+			state.mu.Unlock()
+		}()
 		start := time.Now()
-		out := f.check("A", CheckRequest{RemoteScan: true, RemoteTimeout: 400 * time.Millisecond})
+		out := f.check("A", CheckRequest{RemoteScan: true, RemoteTimeout: 2 * time.Second})
 		elapsed := time.Since(start)
 		if out.Exit != 2 || out.RemoteRun == nil || out.RemoteRun.State != remoteKindIncomplete {
 			t.Fatalf("task timeout result wrong: %+v", out)
 		}
 		assertReasonsContain(t, out.Reasons, "task_timeout")
+		if containsStr(out.Reasons, "remote_timeout") || containsStr(out.Reasons, "scanner_timeout") || containsStr(out.RemoteRun.Reasons, "remote_timeout") || containsStr(out.RemoteRun.Reasons, "scanner_timeout") {
+			t.Fatalf("task timeout collapsed into another timeout phase: %+v remoteRun=%+v", out, out.RemoteRun)
+		}
+		if _, err := os.Stat(startedFile); err != nil {
+			t.Fatalf("task timeout scanner did not enter scan: %v", err)
+		}
+		v, run := 0, 0
+		for _, doc := range f.scannerObservations() {
+			if strings.Contains(fmt.Sprint(doc["args"]), "--version") {
+				v++
+			} else {
+				run++
+			}
+		}
+		if v != 1 || run != 1 {
+			t.Fatalf("task timeout scanner invocations wrong: version=%d scan=%d", v, run)
+		}
+		taskRequests := 0
+		for _, r := range s1.requests() {
+			if r.Path == "/sonar/api/ce/task" && r.Query.Get("id") == "task-pending-forever" {
+				taskRequests++
+			}
+		}
+		if taskRequests == 0 {
+			t.Fatalf("task timeout never polled the real CE task")
+		}
 		if s1.countPath("/api/qualitygates/project_status") != 0 || elapsed > 3*time.Second {
 			t.Fatalf("task timeout not bounded or queried gate: elapsed=%v gate=%d", elapsed, s1.countPath("/api/qualitygates/project_status"))
+		}
+		if matches, _ := filepath.Glob(filepath.Join(f.cache, "runs", "sonar-*")); len(matches) != 0 {
+			t.Fatalf("task timeout left scratch directories: %v", matches)
 		}
 		assertLocalClean(t, out)
 		assertStrictQueries(t)
@@ -2787,15 +2834,68 @@ func TestRemoteScanMarkerIsolationSuccessFailureTimeout(t *testing.T) {
 	// Task-wait timeout path with marker-bearing diagnostic in task responses.
 	s1.clear()
 	s2.clear()
+	clearObservationDir(t, f.scanObserveDir)
 	state1.addTask("isoTaskPending", mockTaskSpec{ComponentKey: "a", SubmitLogin: identityA, AnalysisID: "never", Statuses: []string{"PENDING"}})
 	remoteWriteFile(t, filepath.Join(f.rootByProject["A"], "src", "task-id.txt"), "isoTaskPending\n", 0o644)
-	f.setScannerConfig(remoteFixtureConfig{})
-	out = f.check("A", CheckRequest{RemoteScan: true, RemoteTimeout: 450 * time.Millisecond})
+	startedTaskFile := filepath.Join(f.base, "task-timeout-iso-started")
+	_ = os.Remove(startedTaskFile)
+	f.setScannerConfig(remoteFixtureConfig{ScanStartedFile: startedTaskFile})
+	// A slow preflight response must not consume the shared budget before the
+	// real single scan and PENDING CE poll are reached.
+	state1.mu.Lock()
+	state1.systemHandler = func(w http.ResponseWriter, r *http.Request) bool {
+		time.Sleep(500 * time.Millisecond)
+		return false
+	}
+	state1.mu.Unlock()
+	taskStart := time.Now()
+	out = f.check("A", CheckRequest{RemoteScan: true, RemoteTimeout: 2 * time.Second})
+	taskElapsed := time.Since(taskStart)
+	state1.mu.Lock()
+	state1.systemHandler = nil
+	state1.mu.Unlock()
 	if out.Exit != 2 || out.RemoteRun == nil || out.RemoteRun.State != remoteKindIncomplete {
 		t.Fatalf("task timeout path result wrong: %+v", out)
 	}
 	assertReasonsContain(t, out.Reasons, "task_timeout")
+	if containsStr(out.Reasons, "remote_timeout") || containsStr(out.Reasons, "scanner_timeout") || containsStr(out.RemoteRun.Reasons, "remote_timeout") || containsStr(out.RemoteRun.Reasons, "scanner_timeout") {
+		t.Fatalf("task timeout path collapsed into another timeout phase: %+v remoteRun=%+v", out, out.RemoteRun)
+	}
+	if _, err := os.Stat(startedTaskFile); err != nil {
+		t.Fatalf("task timeout path scanner did not enter scan: %v", err)
+	}
+	v, run := 0, 0
+	for _, doc := range f.scannerObservations() {
+		if strings.Contains(fmt.Sprint(doc["args"]), "--version") {
+			v++
+		} else {
+			run++
+		}
+	}
+	if v != 1 || run != 1 {
+		t.Fatalf("task timeout path scanner invocations wrong: version=%d scan=%d", v, run)
+	}
+	taskRequests := 0
+	for _, r := range s1.requests() {
+		if r.Path == "/sonar/api/ce/task" && r.Query.Get("id") == "isoTaskPending" {
+			taskRequests++
+		}
+	}
+	if taskRequests == 0 {
+		t.Fatalf("task timeout path never polled the real CE task")
+	}
+	if s1.countPath("/api/qualitygates/project_status") != 0 || len(s2.requests()) != 0 || taskElapsed > 4*time.Second {
+		t.Fatalf("task timeout path not bounded, queried gate, or leaked to s2: elapsed=%v gate=%d s2=%d", taskElapsed, s1.countPath("/api/qualitygates/project_status"), len(s2.requests()))
+	}
+	if matches, _ := filepath.Glob(filepath.Join(f.cache, "runs", "sonar-*")); len(matches) != 0 {
+		t.Fatalf("task timeout path left scratch directories: %v", matches)
+	}
+	if len(out.Items) != 1 || out.Items[0].State != "clean" {
+		t.Fatalf("task timeout path local result not preserved: %+v", out.Items)
+	}
 	assertOutputNoMarker(t, out, markerA)
+	assertOutputNoMarker(t, out, markerB)
+	assertOutputNoMarker(t, out, markerC)
 	assertTreesNoMarker(t, "task-timeout")
 }
 
