@@ -110,6 +110,18 @@ func RunProcess(spec ExecSpec) ExecResult {
 		return res
 	}
 	res.ExecTmp = execTmp
+	released := false
+	releaseStart := func() {
+		if released {
+			return
+		}
+		released = true
+		if spec.AfterStart != nil {
+			spec.AfterStart()
+			spec.AfterStart = nil
+		}
+	}
+	defer releaseStart()
 	if spec.Cancel != nil {
 		select {
 		case <-spec.Cancel:
@@ -119,15 +131,44 @@ func RunProcess(spec ExecSpec) ExecResult {
 		default:
 		}
 	}
-	exe, reason := resolveExecutable(spec.Dir, spec.Argv[0])
-	if exe == "" {
-		if reason == "missing" {
-			res.MissingTool = true
+	var exe string
+	if spec.Executable != "" {
+		exe = spec.Executable
+		if spec.ExpectedIdentity != nil {
+			if reason := verifyExecutableIdentityPath(exe, spec.ExpectedIdentity); reason != "" {
+				res.StartError = reason
+				_ = os.RemoveAll(execTmp)
+				return res
+			}
 		} else {
-			res.StartError = reason
+			fi, err := os.Stat(exe)
+			if err != nil {
+				if os.IsNotExist(err) {
+					res.MissingTool = true
+				} else {
+					res.StartError = err.Error()
+				}
+				_ = os.RemoveAll(execTmp)
+				return res
+			}
+			if !fi.Mode().IsRegular() {
+				res.StartError = "unsafe executable file"
+				_ = os.RemoveAll(execTmp)
+				return res
+			}
 		}
-		_ = os.RemoveAll(execTmp)
-		return res
+	} else {
+		var reason string
+		exe, reason = resolveExecutable(spec.Dir, spec.Argv[0])
+		if exe == "" {
+			if reason == "missing" {
+				res.MissingTool = true
+			} else {
+				res.StartError = reason
+			}
+			_ = os.RemoveAll(execTmp)
+			return res
+		}
 	}
 	outR, outW, err := os.Pipe()
 	if err != nil {
@@ -157,6 +198,7 @@ func RunProcess(spec ExecSpec) ExecResult {
 		_ = os.RemoveAll(execTmp)
 		return res
 	}
+	releaseStart()
 	defer proc.Close()
 	_ = outW.Close()
 	_ = errW.Close()

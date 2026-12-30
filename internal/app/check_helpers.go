@@ -39,6 +39,7 @@ type resolvedCheck struct {
 	Scope           []string
 	ToolIdentity    *core.ToolIdentity
 	InputBinding    map[string]string
+	Producer        string
 	AuthCode        string // "", missing_entry, untrusted_command, missing_input...
 	HasTrusted      bool
 	MissingEntry    bool
@@ -265,6 +266,7 @@ func resolveCheckPolicy(root string, cfg *core.Config, tp *core.TrustProject, ch
 	rc.Tool = tc.Tool
 	rc.Adapter = tc.Adapter
 	rc.Profile = tc.Profile
+	rc.Producer = tp.Producer
 	if rc.Profile == "" {
 		rc.Profile = tp.Profile
 	}
@@ -292,6 +294,36 @@ func resolveCheckPolicy(root string, cfg *core.Config, tp *core.TrustProject, ch
 			return rc
 		}
 		rc.Scope = append([]string{}, tc.Scope...)
+	}
+	if !rc.MissingEntry && (rc.Req.Report == "json-v1" || tc.Adapter == "json@1") {
+		if rc.Req.Report != "json-v1" || tc.Adapter != "json@1" {
+			rc.AuthCode = "untrusted_command"
+			return rc
+		}
+		if tc.ProjectMetric != nil {
+			if *tc.ProjectMetric != chk.ProjectMetric {
+				rc.AuthCode = "untrusted_command"
+				return rc
+			}
+			if chk.ProjectMetric {
+				if len(chk.Scope) != 0 || len(tc.Scope) != 0 {
+					rc.AuthCode = "untrusted_command"
+					return rc
+				}
+			} else if len(tc.Scope) == 0 || !equalSortedStringSets(tc.Scope, chk.Scope) {
+				rc.AuthCode = "untrusted_command"
+				return rc
+			}
+			rc.Scope = append([]string{}, tc.Scope...)
+		} else if len(tc.Scope) > 0 || tc.Scope != nil {
+			// New normal JSON-v1 bindings carry a non-empty scope; old hand
+			// written entries without scope/projectMetric keep legacy semantics.
+			if chk.ProjectMetric || len(tc.Scope) == 0 || !equalSortedStringSets(tc.Scope, chk.Scope) {
+				rc.AuthCode = "untrusted_command"
+				return rc
+			}
+			rc.Scope = append([]string{}, tc.Scope...)
+		}
 	}
 	rc.IdentityVersion = tc.IdentityVersion
 	if rc.IdentityVersion == "" {
@@ -371,7 +403,7 @@ func equalSortedStringSets(a, b []string) bool {
 func policyEquivalent(a, b resolvedCheck) bool {
 	return a.AuthCode == b.AuthCode && a.HasTrusted == b.HasTrusted && a.MissingEntry == b.MissingEntry &&
 		core.EqualStrings(a.Argv, b.Argv) && a.Tool == b.Tool && a.Adapter == b.Adapter &&
-		core.EqualStrings(a.Scope, b.Scope) &&
+		core.EqualStrings(a.Scope, b.Scope) && a.Producer == b.Producer &&
 		toolIdentityEqual(a.ToolIdentity, b.ToolIdentity) &&
 		reflect.DeepEqual(a.InputBinding, b.InputBinding) &&
 		a.Profile == b.Profile && a.RuleDigest == b.RuleDigest && a.IdentityVersion == b.IdentityVersion &&

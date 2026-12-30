@@ -50,7 +50,7 @@ func initCanceled(cancel <-chan struct{}) bool {
 	}
 }
 
-func (a *App) liveVerifyAllAuthChecks(root string, checks []interactiveAuthCheck) (string, string) {
+func (a *App) liveVerifyAllAuthChecks(root string, snap *core.Snapshot, checks []interactiveAuthCheck) (string, string) {
 	for _, ac := range checks {
 		if ac.toolIdentity == nil && ac.missingToolCode == "" {
 			continue
@@ -59,7 +59,7 @@ func (a *App) liveVerifyAllAuthChecks(root string, checks []interactiveAuthCheck
 		// validated against the identity observed during this review.
 		rc := &resolvedCheck{Argv: ac.chk.Argv, ToolIdentity: ac.toolIdentity, InputBinding: ac.inputBinding}
 		ce := &checkEntry{currentTool: ac.toolIdentity}
-		if code, next := a.verifyLiveToolAndBinding(root, ce, rc, ac.toolIdentity != nil); code != "" {
+		if code, next := a.verifySnapshotToolAndBinding(snap, root, ce, rc, ac.toolIdentity != nil); code != "" {
 			return code, next + "；检查 " + ac.chk.ID + " 的工具或输入与审阅内容不一致，请重新运行 xmochi init 审阅授权"
 		}
 	}
@@ -70,9 +70,42 @@ func (a *App) liveVerifyAllAuthChecks(root string, checks []interactiveAuthCheck
 // callers keep using RunInit unchanged.
 func (a *App) RunInitInteractive(req InitRequest, in io.Reader, out io.Writer) int {
 	root := a.b.Root()
-	if xe := a.recoverPendingInitTransaction(); xe != nil {
-		fmt.Fprintf(out, "%s: %s\n", xe.Code, xe.Message)
-		return 2
+	if present, j, _, jxe := a.inspectPendingInitJournal(); present {
+		if initCanceled(req.Cancel) {
+			fmt.Fprintln(out, "canceled: 已取消；检测到待恢复的 init 事务但未写入或恢复任何文件。")
+			return 2
+		}
+		fmt.Fprintln(out, "检测到共享状态根存在待恢复的 init 事务日志 "+initJournalRel+"；尚未写入、恢复或删除任何项目/授权文件。")
+		if j != nil {
+			fmt.Fprintf(out, "  待恢复事务根: %s；配置: %s；状态文件数: %d\n", j.Root, j.ConfigRel, len(j.StateFiles))
+		}
+		if jxe != nil {
+			fmt.Fprintf(out, "  事务日志无法解析: %s: %s\n", jxe.Code, jxe.Message)
+		}
+		fmt.Fprint(out, "是否现在获取状态根独占锁恢复该待处理事务？[y/N] ")
+		ok, canceled, _ := readConfirmation(in, req.Cancel)
+		if canceled {
+			fmt.Fprintln(out, "canceled: 已取消；未恢复或写入任何项目/授权文件。")
+			return 2
+		}
+		if !ok {
+			fmt.Fprintln(out, "未确认（默认拒绝）：未恢复或写入任何项目/授权文件；后续可运行 xmochi init --recover 明确恢复。")
+			return 2
+		}
+		unlock, lerr := a.acquireStateSessionLock()
+		if lerr != nil {
+			fmt.Fprintf(out, "%s: %s\n未恢复或写入任何文件。\n", lerr.Code, lerr.Message)
+			return 2
+		}
+		defer unlock()
+		// Re-inspect under the exclusive lock; only a journal still matching
+		// this transaction's expected new bytes will be rolled back.
+		if xe := a.recoverPendingInitTransactionLocked(); xe != nil {
+			fmt.Fprintf(out, "%s: %s\n", xe.Code, xe.Message)
+			return 2
+		}
+		fmt.Fprintln(out, "已恢复待处理的 init 事务并清理事务日志；请重新运行 xmochi init 审阅/继续。")
+		return 0
 	}
 	project, xe := a.interactiveProjectID(root, req)
 	if xe != nil {
@@ -107,13 +140,17 @@ func (a *App) RunInitInteractive(req InitRequest, in io.Reader, out io.Writer) i
 		return 2
 	}
 	a.printInteractiveInitState(st, out)
-	fmt.Fprint(out, "\n确认写入配置并授权执行以上检查？[y/N] ")
-	ok, canceled, _ := readConfirmation(in, req.Cancel)
+	fmt.Fprint(out, "\n确认写入配置并授权执行以上检查？[y/N]（输入 s/skeleton 仅生成可编辑骨架（项目配置骨架），不授权、不执行） ")
+	choice, canceled, _ := readConfirmationChoice(in, req.Cancel)
 	if canceled {
 		fmt.Fprintln(out, "canceled: 已取消；未写入任何项目或授权文件，也未执行工具。")
 		return 2
 	}
-	if !ok {
+	if choice == "skeleton" {
+		fmt.Fprintln(out, "\n已选择仅生成可编辑骨架：不授权、不执行工具、不写 trust/registry。")
+		return a.runInteractiveSkeletonCommit(req, out, root, project, st)
+	}
+	if choice != "yes" {
 		fmt.Fprintln(out, "未确认（默认拒绝）：未写入任何项目或授权文件，也未执行工具。")
 		return 2
 	}
@@ -123,8 +160,8 @@ func (a *App) RunInitInteractive(req InitRequest, in io.Reader, out io.Writer) i
 		return 2
 	}
 	defer unlock()
-	if xe := a.recoverPendingInitTransactionLocked(); xe != nil {
-		fmt.Fprintf(out, "%s: %s\n未写入任何项目或授权文件。\n", xe.Code, xe.Message)
+	if present, _, _, _ := a.inspectPendingInitJournal(); present {
+		fmt.Fprintln(out, "state_busy: 锁内检测到待恢复的 init 事务日志 init-transaction.json；未自动恢复、未写入任何项目或授权文件。请先运行 xmochi init --recover 明确恢复后重新运行 xmochi init。")
 		return 2
 	}
 	if initCanceled(req.Cancel) {
@@ -156,6 +193,10 @@ func (a *App) RunInitInteractive(req InitRequest, in io.Reader, out io.Writer) i
 		execSnap, cx := a.b.CaptureWorkspace(root)
 		if cx != nil {
 			fmt.Fprintf(out, "%s: %s\n未写入任何项目或授权文件。\n", cx.Code, cx.Message)
+			return 2
+		}
+		if xe := compareReviewedSnapshotForProbe(st2, execSnap); xe != nil {
+			fmt.Fprintf(out, "%s: %s\n未执行探测、未写入任何项目或授权文件，请重新运行 xmochi init 审阅授权。\n", xe.Code, xe.Message)
 			return 2
 		}
 		probed := map[string]string{}
@@ -198,7 +239,7 @@ func (a *App) RunInitInteractive(req InitRequest, in io.Reader, out io.Writer) i
 		fmt.Fprintln(out, "state_error: 既有 json-v1 检查未能绑定 tool 标识；未写入任何项目或授权文件。")
 		return 2
 	}
-	if code, next := a.liveVerifyAllAuthChecks(root, st2.authChecks); code != "" {
+	if code, next := a.liveVerifyAllAuthChecks(root, st2.snap, st2.authChecks); code != "" {
 		fmt.Fprintf(out, "%s: %s\n未写入任何项目或授权文件。\n", code, next)
 		return 2
 	}
@@ -258,8 +299,11 @@ func (a *App) runInteractiveSkeleton(req InitRequest, in io.Reader, out io.Write
 		return 2
 	}
 	a.printInteractiveInitState(st, out)
+	if len(st.plan.goFormatSkipped) > 0 {
+		fmt.Fprintln(out, "\n说明：已识别 Go 模块，但 scope 内没有任何 .go 文件，无适用 Go 格式检查；未生成或授权 root-gofmt。")
+	}
 	fmt.Fprintln(out, "\n当前没有可授权执行的内置受支持入口（自定义业务规则/脚本需要可编辑骨架）。")
-	fmt.Fprint(out, "是否仅生成可编辑项目配置骨架（不执行工具、不生成 trust/registry、不授权）？[y/N] ")
+	fmt.Fprint(out, "是否仅生成可编辑骨架（仅写入项目配置骨架；不执行工具、不生成 trust/registry、不授权）？[y/N] ")
 	ok, canceled, _ := readConfirmation(in, req.Cancel)
 	if canceled {
 		fmt.Fprintln(out, "canceled: 已取消；未写入任何项目或授权文件，也未执行工具。")
@@ -269,14 +313,22 @@ func (a *App) runInteractiveSkeleton(req InitRequest, in io.Reader, out io.Write
 		fmt.Fprintln(out, "未确认（默认拒绝）：未写入任何项目或授权文件，也未执行工具。")
 		return 2
 	}
+	return a.runInteractiveSkeletonCommit(req, out, root, project, st)
+}
+
+func (a *App) runInteractiveSkeletonCommit(req InitRequest, out io.Writer, root, project string, st *interactiveInitState) int {
+	if initCanceled(req.Cancel) {
+		fmt.Fprintln(out, "canceled: 已取消；未写入任何项目或授权文件，也未执行工具。")
+		return 2
+	}
 	unlock, lerr := a.acquireStateSessionLock()
 	if lerr != nil {
 		fmt.Fprintf(out, "%s: %s\n未写入任何项目或授权文件。\n", lerr.Code, lerr.Message)
 		return 2
 	}
 	defer unlock()
-	if xe := a.recoverPendingInitTransactionLocked(); xe != nil {
-		fmt.Fprintf(out, "%s: %s\n未写入任何项目或授权文件。\n", xe.Code, xe.Message)
+	if present, _, _, _ := a.inspectPendingInitJournal(); present {
+		fmt.Fprintln(out, "state_busy: 锁内检测到待恢复的 init 事务日志 init-transaction.json；未自动恢复、未写入任何项目或授权文件。请先运行 xmochi init --recover 明确恢复后重新运行 xmochi init。")
 		return 2
 	}
 	if initCanceled(req.Cancel) {
@@ -288,12 +340,14 @@ func (a *App) runInteractiveSkeleton(req InitRequest, in io.Reader, out io.Write
 		fmt.Fprintf(out, "%s: %s\n未写入任何项目或授权文件。\n", sx.Code, sx.Message)
 		return 2
 	}
-	st2, xe := a.buildInteractiveInitState(root, project, static2, nil)
+	// Skeleton plans never generate the runnable Go format entry; they keep the
+	// editable placeholder template path.
+	st2, xe := a.buildInteractiveInitStateMode(root, project, static2, nil, false)
 	if xe != nil {
 		fmt.Fprintf(out, "%s: %s\n未写入任何项目或授权文件。\n", xe.Code, xe.Message)
 		return 2
 	}
-	if st2.preStateDigest != st.preStateDigest {
+	if st2.envDigest != st.envDigest {
 		fmt.Fprintln(out, "plan_mismatch: 配置、授权状态、工作区内容/模式或工具身份在确认前发生变化；未写入任何项目或授权文件，请重新运行 xmochi init。")
 		return 2
 	}
@@ -304,6 +358,9 @@ func (a *App) runInteractiveSkeleton(req InitRequest, in io.Reader, out io.Write
 	if xe := a.commitInteractiveInit(st2, false); xe != nil {
 		fmt.Fprintf(out, "%s: %s\n", xe.Code, xe.Message)
 		return 2
+	}
+	if len(st.plan.goFormatSkipped) > 0 {
+		fmt.Fprintln(out, "\n说明：已识别 Go 模块，但 scope 内没有任何 .go 文件，无适用 Go 格式检查；未生成或授权 root-gofmt。")
 	}
 	if st2.writeConfig {
 		fmt.Fprintf(out, "\n已写入可编辑骨架: %s\n", filepath.Join(canonicalPath(st2.root), ".xmochi", "project.json"))

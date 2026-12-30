@@ -15,6 +15,10 @@ import (
 	"github.com/Lixiuxiu559/xMochi/internal/core"
 )
 
+// checkFinalBoundaryHook is a package-internal deterministic test seam for
+// the final short commit boundary. It never affects production behavior.
+var checkFinalBoundaryHook func(stage, project, runID string)
+
 type CheckRequest struct {
 	Mode       string // "", incremental, full, staged, base
 	BaseArg    *string
@@ -482,46 +486,57 @@ func (a *App) RunCheck(req CheckRequest) core.CheckOutput {
 		ce.expected, ce.objUnsafe = expectedObjects(chk, snap)
 		ce.rc = resolveCheckPolicy(root, cfg, frozenTP, chk, snap)
 		if ce.rc.HasTrusted && ce.rc.AuthCode == "" && len(ce.rc.Argv) > 0 {
-			cur, txe := a.b.ResolveToolIdentity(root, ce.rc.Argv[0])
-			if txe == nil {
-				ce.currentTool = cur
-			}
-			if ce.rc.ToolIdentity != nil {
-				storedCur, sxe := a.b.ResolveToolIdentity(root, ce.rc.ToolIdentity.Path)
-				switch {
-				case sxe != nil && sxe.Code == "missing_tool":
-					if ce.currentTool == nil {
-						ce.toolErrCode = "missing_tool"
-						ce.toolErrMsg = sxe.Message
-					} else if !toolIdentityEqual(ce.rc.ToolIdentity, ce.currentTool) {
+			_, relativeEntry := workspaceRelativeEntry(ce.rc.Argv[0])
+			if relativeEntry {
+				// Relative entry scripts are bound to the actual captured snapshot,
+				// not the live workspace or host tool identity path.
+				if code, msg := verifyArgv0Snapshot(snap, &ce.rc); code != "" {
+					ce.toolMismatch = code == "untrusted_command"
+					ce.toolErrCode = code
+					ce.toolErrMsg = msg
+				}
+			} else {
+				cur, txe := a.b.ResolveToolIdentity(root, ce.rc.Argv[0])
+				if txe == nil {
+					ce.currentTool = cur
+				}
+				if ce.rc.ToolIdentity != nil {
+					storedCur, sxe := a.b.ResolveToolIdentity(root, ce.rc.ToolIdentity.Path)
+					switch {
+					case sxe != nil && sxe.Code == "missing_tool":
+						if ce.currentTool == nil {
+							ce.toolErrCode = "missing_tool"
+							ce.toolErrMsg = sxe.Message
+						} else if !toolIdentityEqual(ce.rc.ToolIdentity, ce.currentTool) {
+							ce.toolMismatch = true
+							ce.toolErrCode = "untrusted_command"
+							ce.toolErrMsg = "工具身份与受信记录不一致（路径、权限、大小、时间或内容变化）：请重新运行 xmochi init 审阅授权后再检查（不会自动替换工具）"
+						}
+					case sxe != nil:
+						ce.toolMismatch = true
+						ce.toolErrCode = "untrusted_command"
+						ce.toolErrMsg = "工具权限/身份已变化且无法按受信记录验证（" + sxe.Message + "）；请重新运行 xmochi init 审阅授权后再检查"
+					case !toolIdentityEqual(ce.rc.ToolIdentity, storedCur):
+						ce.toolMismatch = true
+						ce.toolErrCode = "untrusted_command"
+						ce.toolErrMsg = "工具身份与受信记录不一致（路径、权限、大小、时间或内容变化）：请重新运行 xmochi init 审阅授权后再检查（不会自动替换工具）"
+					case txe != nil:
+						ce.toolErrCode = txe.Code
+						ce.toolErrMsg = txe.Message
+					case !toolIdentityEqual(ce.rc.ToolIdentity, ce.currentTool):
 						ce.toolMismatch = true
 						ce.toolErrCode = "untrusted_command"
 						ce.toolErrMsg = "工具身份与受信记录不一致（路径、权限、大小、时间或内容变化）：请重新运行 xmochi init 审阅授权后再检查（不会自动替换工具）"
 					}
-				case sxe != nil:
-					ce.toolMismatch = true
-					ce.toolErrCode = "untrusted_command"
-					ce.toolErrMsg = "工具权限/身份已变化且无法按受信记录验证（" + sxe.Message + "）；请重新运行 xmochi init 审阅授权后再检查"
-				case !toolIdentityEqual(ce.rc.ToolIdentity, storedCur):
-					ce.toolMismatch = true
-					ce.toolErrCode = "untrusted_command"
-					ce.toolErrMsg = "工具身份与受信记录不一致（路径、权限、大小、时间或内容变化）：请重新运行 xmochi init 审阅授权后再检查（不会自动替换工具）"
-				case txe != nil:
+				} else if txe != nil {
 					ce.toolErrCode = txe.Code
 					ce.toolErrMsg = txe.Message
-				case !toolIdentityEqual(ce.rc.ToolIdentity, ce.currentTool):
-					ce.toolMismatch = true
-					ce.toolErrCode = "untrusted_command"
-					ce.toolErrMsg = "工具身份与受信记录不一致（路径、权限、大小、时间或内容变化）：请重新运行 xmochi init 审阅授权后再检查（不会自动替换工具）"
 				}
-			} else if txe != nil {
-				ce.toolErrCode = txe.Code
-				ce.toolErrMsg = txe.Message
+				if ce.rc.Req.Report == core.GoFormatReport && ce.rc.ToolIdentity == nil && ce.currentTool != nil {
+					ce.dynamicToolDigest = toolIdentityDigest(ce.currentTool)
+				}
 			}
-			if ce.rc.Req.Report == core.GoFormatReport && ce.rc.ToolIdentity == nil && ce.currentTool != nil {
-				ce.dynamicToolDigest = toolIdentityDigest(ce.currentTool)
-			}
-			if code, msg := verifyInputBindingLive(a.b, root, ce.rc.InputBinding); code != "" {
+			if code, msg := verifyInputBindingSnapshot(snap, ce.rc.InputBinding); code != "" {
 				ce.bindingCode = code
 				ce.bindingMsg = msg
 			}
@@ -905,22 +920,41 @@ func (a *App) RunCheck(req CheckRequest) core.CheckOutput {
 	// identity and bound workspace inputs at every native tool launch boundary
 	// (including each gofmt chunk). On denial the caller must not start a
 	// process.
-	authorizeLaunch := func(ce *checkEntry, item *core.Item) (bool, string, string) {
+	authorizeLaunch := func(ce *checkEntry, item *core.Item, spec *core.ExecSpec, workdir string) (bool, string, string) {
 		launchProducer := ""
 		if frozenTP != nil {
 			launchProducer = frozenTP.Producer
 		}
-		authSnap, authXE := a.readCommittedAuthState(project, launchProducer)
+		// Input drift scans can run Git and must stay outside the short shared
+		// read-lock window held across final authorization and process start.
+		if capture != nil {
+			if dr := a.b.DetectInputDrift(root, capture); dr.Err != nil || len(dr.ChangedPaths) > 0 || dr.RefsChanged || dr.AllAffected || dr.IndexChanged {
+				return false, "input_changed", "输入在检查期间发生变化，已停止后续启动；请重新发起检查"
+			}
+		}
+		authSnap, unlock, authXE := a.acquireCommittedAuthState(project, launchProducer)
 		if authXE != nil {
 			return false, authXE.Code, nextForReason(authXE.Code)
 		}
+		release := func() {
+			if unlock != nil {
+				unlock()
+				unlock = nil
+			}
+		}
 		freshTrust, present, err := authSnap.Trust, authSnap.TrustPresent, authSnap.TrustErr
 		if err != nil || !present || freshTrust == nil {
+			release()
 			return false, "untrusted_command", untrustedCommandNext(a.b.StatePath(), project, root, ce.chk)
 		}
 		tp, ok := freshTrust.Projects[project]
 		if !ok {
+			release()
 			return false, "untrusted_command", untrustedCommandNext(a.b.StatePath(), project, root, ce.chk)
+		}
+		if frozenTP != nil && tp.Producer != frozenTP.Producer {
+			release()
+			return false, "untrusted_command", "受保护 trust.json 中项目 " + project + " 的 producer 已从 " + frozenTP.Producer + " 变更为 " + tp.Producer + "；本次检查固定的是原 producer 身份，请重新运行 xmochi init 审阅授权后再检查"
 		}
 		effectiveTP, _, effReason := a.effectiveTrustForRoot(project, root, cfg, &tp)
 		rcNow := resolveCheckPolicy(root, cfg, &tp, ce.chk, snap)
@@ -936,27 +970,35 @@ func (a *App) RunCheck(req CheckRequest) core.CheckOutput {
 				reason = "untrusted_command"
 			}
 			ce.rc.Req = rcNow.Req
+			release()
 			return false, reason, untrustedCommandNext(a.b.StatePath(), project, root, ce.chk)
 		}
 		if !policyEquivalent(ce.rc, rcNow) {
 			ce.rc.Req = rcNow.Req
+			release()
 			return false, "untrusted_command", untrustedCommandNext(a.b.StatePath(), project, root, ce.chk)
 		}
 		if frozenTP != nil && frozenTP.Producer != "" {
 			if reason, next := registrationLaunchFailure(authSnap, ce.chk.ID, rcNow.Profile); reason != "" {
 				ce.rc.Req = rcNow.Req
+				release()
 				return false, reason, next
 			}
 		}
-		if code, next := a.verifyLiveToolAndBinding(root, ce, &rcNow, true); code != "" {
+		execPath, expected, code, next := a.resolveLaunchExecutable(snap, workdir, root, ce, &rcNow, true)
+		if code != "" {
 			ce.rc.Req = rcNow.Req
+			release()
 			return false, code, next
 		}
-		if capture != nil {
-			if dr := a.b.DetectInputDrift(root, capture); dr.Err != nil || len(dr.ChangedPaths) > 0 || dr.RefsChanged || dr.AllAffected || dr.IndexChanged {
-				return false, "input_changed", "输入在检查期间发生变化，已停止后续启动；请重新发起检查"
-			}
+		if execPath == "" {
+			release()
+			return false, "untrusted_command", untrustedCommandNext(a.b.StatePath(), project, root, ce.chk)
 		}
+		spec.Executable = execPath
+		spec.ExpectedIdentity = expected
+		spec.AfterStart = unlock
+		unlock = nil
 		return true, "", ""
 	}
 	executeEntry := func(i int, ce *checkEntry, rejectReasons []string) {
@@ -994,8 +1036,8 @@ func (a *App) RunCheck(req CheckRequest) core.CheckOutput {
 			authBusy := false
 			res := a.runGofmtCheck(scratch, workdir, ce.rc.Argv, ce.expected, ce.chk, ce.rc.Tool,
 				time.Duration(ce.rc.Req.TimeoutSeconds)*time.Second, req.Cancel,
-				func() (bool, string) {
-					ok, reason, next := authorizeLaunch(ce, item)
+				func(spec *core.ExecSpec) (bool, string) {
+					ok, reason, next := authorizeLaunch(ce, item, spec, workdir)
 					authNext = next
 					if !ok && reason == "state_busy" {
 						noteStateBusy()
@@ -1038,7 +1080,12 @@ func (a *App) RunCheck(req CheckRequest) core.CheckOutput {
 				}
 			}
 		} else {
-			if authorized, reason, next := authorizeLaunch(ce, item); !authorized {
+			spec := core.ExecSpec{
+				Dir: workdir, ScratchRoot: filepath.Join(scratch, "execroot"), Argv: ce.rc.Argv,
+				Timeout: time.Duration(ce.rc.Req.TimeoutSeconds) * time.Second, Grace: 5 * time.Second,
+				MaxStdout: 64 << 20, MaxStderr: 64 << 10, Cancel: req.Cancel,
+			}
+			if authorized, reason, next := authorizeLaunch(ce, item, &spec, workdir); !authorized {
 				if reason == "state_busy" {
 					noteStateBusy()
 				}
@@ -1060,11 +1107,7 @@ func (a *App) RunCheck(req CheckRequest) core.CheckOutput {
 				return
 			}
 			started = a.b.ClockNow()
-			execRes := a.b.RunProcessExec(core.ExecSpec{
-				Dir: workdir, ScratchRoot: filepath.Join(scratch, "execroot"), Argv: ce.rc.Argv,
-				Timeout: time.Duration(ce.rc.Req.TimeoutSeconds) * time.Second, Grace: 5 * time.Second,
-				MaxStdout: 64 << 20, MaxStderr: 64 << 10, Cancel: req.Cancel,
-			})
+			execRes := a.b.RunProcessExec(spec)
 			finished = a.b.ClockNow()
 			if finished.Before(started) {
 				finished = started
@@ -1089,7 +1132,7 @@ func (a *App) RunCheck(req CheckRequest) core.CheckOutput {
 					customNext = "未找到工具 " + displayGofmtPath(ce.rc.Argv[0]) + "；请安装并确保其可在 PATH 中执行（不会自动安装），或修正受信 argv/入口后重试"
 				}
 			case execRes.StartError != "":
-				if strings.Contains(execRes.StartError, "escape") || strings.Contains(execRes.StartError, "symlink") || strings.Contains(execRes.StartError, "unsafe") {
+				if strings.Contains(execRes.StartError, "escape") || strings.Contains(execRes.StartError, "symlink") || strings.Contains(execRes.StartError, "unsafe") || strings.Contains(execRes.StartError, "untrusted") {
 					primary = "untrusted_command"
 				} else {
 					primary = "execution_error"
@@ -2128,7 +2171,7 @@ func (a *App) RunCheck(req CheckRequest) core.CheckOutput {
 			}
 			if item.Source == "reused" || item.Source == "executed" {
 				requireTool := item.Source == "executed"
-				if code, next := a.verifyLiveToolAndBinding(root, ce, &ce.rc, requireTool); code != "" {
+				if code, next := a.verifySnapshotToolAndBinding(snap, root, ce, &ce.rc, requireTool); code != "" {
 					clearItemInvalid(item, ce, code)
 					if next != "" {
 						item.Next = next
@@ -2250,9 +2293,6 @@ func (a *App) RunCheck(req CheckRequest) core.CheckOutput {
 		}
 	}
 	remoteResolved := a.resolveRemoteFromTask(project, remoteTask)
-	// Stage pending receipts for surviving items in the hidden staging area,
-	// rechecking the latest trust policy and producer registration immediately
-	// before staging. Nothing is published to the discoverable sealed root yet.
 	type stagedReceiptRef struct{ itemID, token string }
 	stagedReceipts := []stagedReceiptRef{}
 	markReceiptFailure := func(itemID, msg string) {
@@ -2274,7 +2314,7 @@ func (a *App) RunCheck(req CheckRequest) core.CheckOutput {
 			switch r {
 			case "input_changed", "credential_changed", "binding_changed", "trust_changed", "trust_revoked", "trust_missing",
 				"trust_unverified", "authorization_changed", "scanner_changed", "untrusted_command", "identity_changed",
-				"canceled", "snapshot_error", "state_error", "cleanup_unconfirmed", "process_leak":
+				"canceled", "snapshot_error", "state_error", "cleanup_unconfirmed", "process_leak", "state_busy":
 				suppressReceipts = true
 			}
 		}
@@ -2282,6 +2322,8 @@ func (a *App) RunCheck(req CheckRequest) core.CheckOutput {
 	if suppressReceipts {
 		pending = nil
 	}
+	// Stage pending receipts in the hidden staging area before the short final
+	// commit boundary. Nothing staged here is discoverable or reusable.
 	for _, pr := range pending {
 		if stateBusySeen {
 			break
@@ -2334,7 +2376,6 @@ func (a *App) RunCheck(req CheckRequest) core.CheckOutput {
 					item.Required = true
 				}
 				if rc2.AuthCode == "" && rc2.HasTrusted && equiv {
-					// Equivalent trusted policy (raw rewrite only): continue to registration check.
 					publishErr = nil
 					badReason = ""
 				} else if rc2.AuthCode != "" {
@@ -2350,7 +2391,7 @@ func (a *App) RunCheck(req CheckRequest) core.CheckOutput {
 			}
 		}
 		reg, regReason := committedRegistration(publishSnap, project, pr.producer)
-		if reg == nil || !reg.Enabled || reg.Generation != pr.gen || reg.Profile != pr.profile || reg.Project != project || reg.Producer != frozenTP.Producer {
+		if reg == nil || !reg.Enabled || reg.Generation != pr.gen || reg.Profile != pr.profile || reg.Project != project || reg.Producer != frozenTP.Producer || (preflightReg != nil && preflightRegErr == nil && reg.Generation != preflightReg.Generation) {
 			if regReason == "" {
 				regReason = "stale_report"
 			}
@@ -2400,16 +2441,8 @@ func (a *App) RunCheck(req CheckRequest) core.CheckOutput {
 			stagedReceipts = append(stagedReceipts, stagedReceiptRef{itemID: pr.itemID, token: token})
 		}
 	}
-	if stateBusySeen {
-		for _, st := range stagedReceipts {
-			_ = a.b.DiscardStagedReceipt(st.token)
-		}
-		stagedReceipts = nil
-	}
-	// Final post-seal verification before decision: recheck this run's input
-	// snapshot/references, local authorization, Sonar binding/trust and
-	// credential reference. Any change invalidates just-published receipts and
-	// any old remote gate so stale results can never become a current pass.
+	// Post-staging final scans and remote/auto checks (outside the shared
+	// commit lock). Any change discards staged tokens before sealing.
 	finalInvalidation := false
 	postSealDriftReasons, postSealDriftAny := runInputDriftCheck()
 	if len(postSealDriftReasons) > 0 {
@@ -2419,30 +2452,30 @@ func (a *App) RunCheck(req CheckRequest) core.CheckOutput {
 		finalInvalidation = true
 		invalidateRemoteDerived(remoteKindIncomplete, []string{"input_changed"})
 	}
-	finalAuthOK, finalAuthReason := localAuthorized()
-	if !finalAuthOK && finalAuthReason == "state_busy" {
+	preAuthOK, preAuthReason := localAuthorized()
+	if !preAuthOK && preAuthReason == "state_busy" {
 		noteStateBusy()
 	}
-	if authPrePublish && !finalAuthOK {
-		if finalAuthReason == "" {
-			finalAuthReason = "untrusted_command"
+	if authPrePublish && !preAuthOK {
+		if preAuthReason == "" {
+			preAuthReason = "untrusted_command"
 		}
 		finalInvalidation = true
 		for i, ce := range entries {
 			if !ce.affected && items[i].State == "not_applicable" {
 				continue
 			}
-			clearItemInvalid(&items[i], ce, finalAuthReason)
+			clearItemInvalid(&items[i], ce, preAuthReason)
 			track[i].reused = nil
 			track[i].violationReasons = nil
 			track[i].hadEvidence = false
 			invalidatedItems[ce.chk.ID] = true
 		}
-		finalPolicyReasons = append(finalPolicyReasons, finalAuthReason)
+		finalPolicyReasons = append(finalPolicyReasons, preAuthReason)
 	}
-	if !finalAuthOK {
+	if !preAuthOK {
 		finalInvalidation = true
-		reason := finalAuthReason
+		reason := preAuthReason
 		if reason == "" {
 			reason = "untrusted_command"
 		}
@@ -2470,7 +2503,7 @@ func (a *App) RunCheck(req CheckRequest) core.CheckOutput {
 			finalPolicyReasons = append(finalPolicyReasons, reason)
 		}
 	}
-	if finalAuthOK && remoteScan != nil {
+	if preAuthOK && remoteScan != nil {
 		remoteResolved = a.resolveRemoteFromTask(project, remoteTask)
 		if remoteScan != nil && (remoteScan.kind == remoteKindOK || remoteScan.kind == remoteKindGateError) && !remoteStateAllowsScan(remoteResolved) {
 			finalInvalidation = true
@@ -2485,6 +2518,276 @@ func (a *App) RunCheck(req CheckRequest) core.CheckOutput {
 	}
 	if stateBusySeen {
 		finalInvalidation = true
+	}
+	// Final short commit boundary: one shared state-root read lock protects
+	// final journal/trust/registration/identity rechecks and all staged token
+	// sealed renames. No long scans or tool execution happen inside the lock.
+	localProducer = ""
+	if frozenTP != nil {
+		localProducer = frozenTP.Producer
+	}
+	if !stateBusySeen && !finalInvalidation {
+		if checkFinalBoundaryHook != nil {
+			checkFinalBoundaryHook("before_lock", project, runID)
+		}
+		unlock, lerr := a.b.AcquireSharedLock(a.stateRootLockName())
+		if lerr != nil {
+			noteStateBusy()
+			finalInvalidation = true
+		} else {
+			boundaryOK := true
+			if checkFinalBoundaryHook != nil {
+				checkFinalBoundaryHook("locked", project, runID)
+			}
+			authCache := map[string]*committedAuthState{}
+			readPair := func(producer string) (*committedAuthState, *core.Error) {
+				if p, ok := authCache[producer]; ok {
+					return p, nil
+				}
+				p, xe := a.readCommittedAuthStateHeld(project, producer)
+				if xe != nil {
+					return nil, xe
+				}
+				authCache[producer] = p
+				return p, nil
+			}
+			validateTrust := func(ce *checkEntry, item *core.Item, pair *committedAuthState) (bool, string) {
+				if pair == nil {
+					return false, "state_busy"
+				}
+				if pair.TrustErr != nil || !pair.TrustPresent || pair.Trust == nil {
+					return false, "untrusted_command"
+				}
+				tp, ok := pair.Trust.Projects[project]
+				if !ok {
+					return false, "untrusted_command"
+				}
+				if frozenTP != nil && tp.Producer != frozenTP.Producer {
+					return false, "untrusted_command"
+				}
+				etp, _, er := a.effectiveTrustForRoot(project, root, cfg, &tp)
+				if er != "" || etp == nil {
+					return false, "untrusted_command"
+				}
+				rc2 := resolveCheckPolicy(root, cfg, etp, ce.chk, snap)
+				if rc2.Req.Required {
+					item.Required = true
+				}
+				if rc2.AuthCode != "" || !rc2.HasTrusted {
+					code := rc2.AuthCode
+					if code == "" {
+						code = "untrusted_command"
+					}
+					return false, code
+				}
+				if !policyEquivalent(ce.rc, rc2) {
+					return false, "untrusted_command"
+				}
+				return true, ""
+			}
+			invalidateBoundaryItem := func(i int, ce *checkEntry, reason string) {
+				clearItemInvalid(&items[i], ce, reason)
+				track[i].reused = nil
+				track[i].violationReasons = nil
+				track[i].hadEvidence = false
+				track[i].handoff = nil
+				invalidatedItems[ce.chk.ID] = true
+				if deduped[ce.chk.ID] {
+					delete(deduped, ce.chk.ID)
+				}
+			}
+			localPair, pxe := readPair(localProducer)
+			if pxe != nil {
+				noteStateBusy()
+				boundaryOK = false
+			}
+			if boundaryOK {
+				for i, ce := range entries {
+					if stateBusySeen {
+						break
+					}
+					item := &items[i]
+					if !ce.affected && item.State == "not_applicable" {
+						continue
+					}
+					if item.State == "incomplete" {
+						continue
+					}
+					if ok, reason := validateTrust(ce, item, localPair); !ok {
+						invalidateBoundaryItem(i, ce, reason)
+						finalPolicyReasons = append(finalPolicyReasons, reason)
+					}
+				}
+			}
+			if stateBusySeen {
+				boundaryOK = false
+			}
+			if boundaryOK {
+				for i, ce := range entries {
+					if stateBusySeen {
+						break
+					}
+					item := &items[i]
+					if !ce.affected && item.State == "not_applicable" {
+						continue
+					}
+					if item.Source == "reused" && track[i].reused != nil {
+						ev := track[i].reused
+						pair, e := readPair(ev.Producer)
+						if e != nil {
+							noteStateBusy()
+							break
+						}
+						if ok, reason := validateTrust(ce, item, pair); !ok {
+							invalidateBoundaryItem(i, ce, reason)
+							if item.Required || reason == "state_busy" {
+								finalPolicyReasons = append(finalPolicyReasons, reason)
+							}
+							continue
+						}
+						reg, code := committedRegistration(pair, project, ev.Producer)
+						if reg == nil {
+							if code == "state_busy" {
+								noteStateBusy()
+								break
+							}
+							invalidateBoundaryItem(i, ce, code)
+							if item.Required || code == "state_busy" {
+								finalPolicyReasons = append(finalPolicyReasons, code)
+							}
+							continue
+						}
+						if frozenTP != nil && ev.Producer == frozenTP.Producer && preflightReg != nil && reg.Generation != preflightReg.Generation {
+							invalidateBoundaryItem(i, ce, "stale_report")
+							if item.Required {
+								finalPolicyReasons = append(finalPolicyReasons, "stale_report")
+							}
+							continue
+						}
+						if _, exe := a.b.VerifyReceiptStructure(project, ev.Producer, reg, ev.Dir, now); exe != nil {
+							invalidateBoundaryItem(i, ce, exe.Code)
+							if item.Required {
+								finalPolicyReasons = append(finalPolicyReasons, exe.Code)
+							}
+							continue
+						}
+						if code, next := a.verifySnapshotToolAndBinding(snap, root, ce, &ce.rc, false); code != "" {
+							invalidateBoundaryItem(i, ce, code)
+							if next != "" {
+								items[i].Next = next
+							}
+							if item.Required {
+								finalPolicyReasons = append(finalPolicyReasons, code)
+							}
+							continue
+						}
+						continue
+					}
+					if item.Source == "executed" && frozenTP != nil && frozenTP.Producer != "" {
+						pair, e := readPair(frozenTP.Producer)
+						if e != nil {
+							noteStateBusy()
+							break
+						}
+						if ok, reason := validateTrust(ce, item, pair); !ok {
+							invalidateBoundaryItem(i, ce, reason)
+							if item.Required || reason == "state_busy" {
+								finalPolicyReasons = append(finalPolicyReasons, reason)
+							}
+							continue
+						}
+						reg, code := committedRegistration(pair, project, frozenTP.Producer)
+						if reg == nil {
+							if code == "state_busy" {
+								noteStateBusy()
+								break
+							}
+							invalidateBoundaryItem(i, ce, code)
+							if item.Required {
+								finalPolicyReasons = append(finalPolicyReasons, code)
+							}
+							continue
+						}
+						bad := ""
+						if !reg.Enabled || reg.Profile != ce.rc.Profile {
+							bad = "stale_report"
+						}
+						if bad == "" {
+							okCheck := false
+							for _, c := range reg.Checks {
+								if c == ce.chk.ID {
+									okCheck = true
+									break
+								}
+							}
+							if !okCheck {
+								bad = "stale_report"
+							}
+						}
+						if bad == "" {
+							for _, r := range reg.RevokedRuns {
+								if r == runID {
+									bad = "stale_report"
+									break
+								}
+							}
+						}
+						if bad == "" && (preflightReg == nil || preflightRegErr != nil || reg.Generation != preflightReg.Generation) {
+							bad = "stale_report"
+						}
+						if bad == "" {
+							if code, next := a.verifySnapshotToolAndBinding(snap, root, ce, &ce.rc, true); code != "" {
+								bad = code
+								if next != "" {
+									items[i].Next = next
+								}
+							}
+						}
+						if bad != "" {
+							invalidateBoundaryItem(i, ce, bad)
+							if item.Required {
+								finalPolicyReasons = append(finalPolicyReasons, bad)
+							}
+						}
+					}
+				}
+			}
+			if stateBusySeen {
+				boundaryOK = false
+			}
+			if !boundaryOK {
+				for _, st := range stagedReceipts {
+					_ = a.b.DiscardStagedReceipt(st.token)
+				}
+				stagedReceipts = nil
+			} else {
+				kept := stagedReceipts[:0]
+				for _, st := range stagedReceipts {
+					if invalidatedItems[st.itemID] {
+						_ = a.b.DiscardStagedReceipt(st.token)
+						continue
+					}
+					kept = append(kept, st)
+				}
+				stagedReceipts = kept
+				for _, st := range stagedReceipts {
+					if _, err := a.b.CommitStagedReceipt(st.token); err != nil {
+						_ = a.b.DiscardStagedReceipt(st.token)
+						markReceiptFailure(st.itemID, errCode(err))
+					}
+				}
+				stagedReceipts = nil
+			}
+			unlock()
+		}
+	}
+	if finalInvalidation || stateBusySeen {
+		for _, st := range stagedReceipts {
+			_ = a.b.DiscardStagedReceipt(st.token)
+		}
+		stagedReceipts = nil
+	}
+	if stateBusySeen {
 		finalPolicyReasons = append(finalPolicyReasons, "state_busy")
 		pending = nil
 		for _, st := range stagedReceipts {
@@ -2509,23 +2812,6 @@ func (a *App) RunCheck(req CheckRequest) core.CheckOutput {
 		if remoteScan != nil {
 			invalidateRemoteWithReason("state_busy")
 		}
-	}
-	if finalInvalidation {
-		// Never publish staged receipts when any final post-seal check found a
-		// change. Cleanup failures leave content only in the hidden staging
-		// tree, outside state/sealed, so discovery/reuse cannot see it.
-		for _, st := range stagedReceipts {
-			_ = a.b.DiscardStagedReceipt(st.token)
-		}
-		stagedReceipts = nil
-	} else {
-		for _, st := range stagedReceipts {
-			if _, err := a.b.CommitStagedReceipt(st.token); err != nil {
-				_ = a.b.DiscardStagedReceipt(st.token)
-				markReceiptFailure(st.itemID, errCode(err))
-			}
-		}
-		stagedReceipts = nil
 	}
 	remoteRequiredUnmet := false
 	for _, ce := range entries {

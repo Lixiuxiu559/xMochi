@@ -86,6 +86,7 @@ type interactiveInitState struct {
 	writeReg    bool
 
 	preStateDigest string
+	envDigest      string
 }
 
 func interactiveSnapshotDigest(snap *core.Snapshot) string {
@@ -266,11 +267,15 @@ func jsonForInitDigest(parts ...string) string {
 }
 
 func (a *App) buildInteractiveInitState(root, projectID string, snap *core.Snapshot, probedTools map[string]string) (*interactiveInitState, *core.Error) {
+	return a.buildInteractiveInitStateMode(root, projectID, snap, probedTools, true)
+}
+
+func (a *App) buildInteractiveInitStateMode(root, projectID string, snap *core.Snapshot, probedTools map[string]string, allowGoFormat bool) (*interactiveInitState, *core.Error) {
 	cfg, cfgRaw, cfgPres, err := a.b.ReadConfig(root)
 	if err != nil {
 		return nil, core.NewError(errCode(err), err.Error())
 	}
-	plan, xe := a.buildInitPlanMode(root, cfg, cfgRaw, cfgPres, projectID, true)
+	plan, xe := a.buildInitPlanMode(root, cfg, cfgRaw, cfgPres, projectID, allowGoFormat, snap)
 	if xe != nil {
 		return nil, xe
 	}
@@ -471,8 +476,10 @@ func (a *App) buildInteractiveInitState(root, projectID string, snap *core.Snaps
 				st.needsProbe = true
 			} else {
 				ac.tool = tool
+				pm := chk.ProjectMetric
 				tc := core.TrustCheck{
 					Argv: append([]string{}, chk.Argv...), Tool: tool, Adapter: "json@1", RuleDigest: ruleDigest,
+					Scope: append([]string{}, chk.Scope...), ProjectMetric: &pm,
 					ToolIdentity: cloneToolIdentity(curTI), InputBinding: cloneInputBinding(binding),
 				}
 				tp.Checks[chk.ID] = tc
@@ -550,10 +557,23 @@ func (a *App) buildInteractiveInitState(root, projectID string, snap *core.Snaps
 					checks = append(checks, ac.chk.ID)
 				}
 				sort.Strings(checks)
+				maxGen, historyRuns, herr := a.b.ReadSealedReceiptHistory(projectID, tp.Producer)
+				if herr != nil {
+					return nil, core.NewError("registration_conflict", "无法读取生产者 "+tp.Producer+" 的历史封存回执以证明可安全重建登记（"+errCode(herr)+"）；保留原状态，请由维护者处理后再运行 xmochi init（不自动重建）")
+				}
+				gen := 1
+				revoked := []string{}
+				if len(historyRuns) > 0 {
+					gen = maxGen + 1
+					if gen < 2 {
+						gen = 2
+					}
+					revoked = append([]string{}, historyRuns...)
+				}
 				st.desiredReg = &core.Registration{
-					Schema: 1, Project: projectID, Producer: tp.Producer, Generation: 1,
+					Schema: 1, Project: projectID, Producer: tp.Producer, Generation: gen,
 					Enabled: true, Checks: checks, Profile: tp.Profile, MaxAgeSeconds: 3600,
-					RevokedRuns: []string{},
+					RevokedRuns: revoked,
 				}
 			}
 		}
@@ -585,6 +605,11 @@ func (a *App) buildInteractiveInitState(root, projectID string, snap *core.Snaps
 			st.regBytes = rb
 		}
 	}
+	st.envDigest = jsonForInitDigest(
+		root, projectID, st.snapDig,
+		stringBool(st.cfgPres), fmt.Sprintf("%04o", st.cfgMode), string(st.cfgRaw),
+		stringBool(st.trPres), fmt.Sprintf("%04o", st.trMode), string(st.trRaw),
+	)
 	var authParts []string
 	for _, ac := range st.authChecks {
 		authParts = append(authParts, ac.chk.ID+"|"+toolIdentityDigest(ac.toolIdentity)+"|"+inputBindingDigest(ac.inputBinding)+"|"+ac.missingToolCode+"|"+ac.adapter)
@@ -607,7 +632,7 @@ func stringBool(v bool) string {
 	return "0"
 }
 
-func readConfirmation(r io.Reader, cancel <-chan struct{}) (bool, bool, error) {
+func readConfirmationChoice(r io.Reader, cancel <-chan struct{}) (string, bool, error) {
 	type res struct {
 		line string
 		err  error
@@ -620,14 +645,26 @@ func readConfirmation(r io.Reader, cancel <-chan struct{}) (bool, bool, error) {
 	}()
 	select {
 	case <-cancel:
-		return false, true, nil
+		return "", true, nil
 	case got := <-ch:
 		if got.err != nil {
-			return false, false, got.err
+			return "", false, got.err
 		}
 		ans := strings.ToLower(strings.TrimSpace(got.line))
-		return ans == "y" || ans == "yes", false, nil
+		switch ans {
+		case "y", "yes":
+			return "yes", false, nil
+		case "s", "skeleton", "骨架":
+			return "skeleton", false, nil
+		default:
+			return "no", false, nil
+		}
 	}
+}
+
+func readConfirmation(r io.Reader, cancel <-chan struct{}) (bool, bool, error) {
+	choice, canceled, err := readConfirmationChoice(r, cancel)
+	return choice == "yes", canceled, err
 }
 
 func hasHardInitGaps(plan *initPlan) bool {
@@ -700,6 +737,9 @@ func (a *App) printInteractiveInitState(st *interactiveInitState, out io.Writer)
 	if len(st.plan.Changes) == 0 && len(st.plan.Gaps) == 0 {
 		fmt.Fprintln(out, "  配置与现有内容一致，无需改写")
 	}
+	for _, mod := range st.plan.goFormatSkipped {
+		fmt.Fprintf(out, "  Go 格式检查: 模块 %s 的 scope 内没有 .go 文件，无适用 Go 格式检查；未生成 root-gofmt（不授权、不执行）\n", mod)
+	}
 	if st.desiredTrust != nil {
 		others := []string{}
 		for p := range st.desiredTrust.Projects {
@@ -733,7 +773,7 @@ func (a *App) printInteractiveInitState(st *interactiveInitState, out io.Writer)
 				st.existingReg.Generation, st.desiredReg.Generation, len(st.existingReg.RevokedRuns), jsonArgvString(st.existingReg.RevokedRuns),
 				jsonArgvString(st.existingReg.Checks), jsonArgvString(st.desiredReg.Checks))
 		} else if st.desiredReg != nil {
-			fmt.Fprintf(out, "registry 变更: 新建 enabled=true profile=%s generation=%d revokedRuns=[] checks=%s\n", st.desiredReg.Profile, st.desiredReg.Generation, jsonArgvString(st.desiredReg.Checks))
+			fmt.Fprintf(out, "registry 变更: 新建 enabled=true profile=%s generation=%d revokedRuns=%s checks=%s\n", st.desiredReg.Profile, st.desiredReg.Generation, jsonArgvString(st.desiredReg.RevokedRuns), jsonArgvString(st.desiredReg.Checks))
 		}
 	}
 	if len(st.authChecks) == 0 {
@@ -810,6 +850,50 @@ func initWriteStatus(present, willWrite bool) string {
 	return "已存在且一致，保留"
 }
 
+// compareReviewedSnapshotForProbe verifies that the Git-aware snapshot used
+// for probe execution matches the static contents/modes/scope that the user
+// reviewed before confirming. Any difference aborts before executing a probe
+// or authorizing unreviewed bytes.
+func compareReviewedSnapshotForProbe(st *interactiveInitState, execSnap *core.Snapshot) *core.Error {
+	if st == nil || execSnap == nil {
+		return core.NewError("plan_mismatch", "实际探测快照缺失，无法对照确认的静态内容")
+	}
+	for _, ac := range st.authChecks {
+		if !ac.needsProbe {
+			continue
+		}
+		bindingExec, xe := buildCheckInputBinding(execSnap, ac.chk)
+		if xe != nil {
+			return core.NewError("plan_mismatch", "实际 Git 感知快照中的检查 "+ac.chk.ID+" 输入缺失或不安全（"+xe.Code+"）；与确认的静态内容/模式不一致")
+		}
+		if !reflect.DeepEqual(bindingExec, ac.inputBinding) {
+			return core.NewError("plan_mismatch", "实际 Git 感知快照中的检查 "+ac.chk.ID+" 输入内容、模式或入口范围与确认的静态审阅不一致")
+		}
+		staticExp, _ := expectedObjects(ac.chk, st.snap)
+		execExp, _ := expectedObjects(ac.chk, execSnap)
+		if !equalSortedStringSets(staticExp, execExp) {
+			return core.NewError("plan_mismatch", "实际 Git 感知快照中检查 "+ac.chk.ID+" 的对象范围与确认的静态审阅不一致")
+		}
+		for _, rel := range staticExp {
+			sf := st.snap.Files[rel]
+			ef := execSnap.Files[rel]
+			if sf == nil || ef == nil || sf.Mode != ef.Mode || sf.Digest != ef.Digest {
+				return core.NewError("plan_mismatch", "实际 Git 感知快照中检查 "+ac.chk.ID+" 的文件 "+rel+" 内容或模式与确认的静态审阅不一致")
+			}
+		}
+		if len(ac.chk.Argv) > 0 {
+			if clean, rel := workspaceRelativeEntry(ac.chk.Argv[0]); rel {
+				sf := st.snap.Files[clean]
+				ef := execSnap.Files[clean]
+				if sf == nil || ef == nil || sf.Mode != ef.Mode || sf.Digest != ef.Digest {
+					return core.NewError("plan_mismatch", "实际 Git 感知快照中的相对入口脚本 "+clean+" 与确认的静态审阅不一致")
+				}
+			}
+		}
+	}
+	return nil
+}
+
 func (a *App) probeExistingJSONCheck(st *interactiveInitState, ac interactiveAuthCheck, execSnap *core.Snapshot, cancel <-chan struct{}) (string, *core.Error) {
 	chk := ac.chk
 	if cancel != nil {
@@ -819,7 +903,8 @@ func (a *App) probeExistingJSONCheck(st *interactiveInitState, ac interactiveAut
 		default:
 		}
 	}
-	if code, next := a.verifyLiveToolAndBinding(st.root, &checkEntry{currentTool: ac.toolIdentity}, &resolvedCheck{Argv: chk.Argv, ToolIdentity: ac.toolIdentity, InputBinding: ac.inputBinding}, true); code != "" {
+	rcCheck := &resolvedCheck{Argv: chk.Argv, ToolIdentity: ac.toolIdentity, InputBinding: ac.inputBinding}
+	if code, next := a.verifySnapshotToolAndBinding(execSnap, st.root, &checkEntry{currentTool: ac.toolIdentity}, rcCheck, true); code != "" {
 		return "", core.NewError(code, next+"；未写入任何授权")
 	}
 	scratch, serr := a.b.CreateScratchDir("init-probe-" + safePrefix(chk.ID))
@@ -840,10 +925,19 @@ func (a *App) probeExistingJSONCheck(st *interactiveInitState, ac interactiveAut
 		}
 		return "", core.NewError("snapshot_error", "无法物化隔离快照："+merr.Error())
 	}
+	execPath, expectedID, lcode, lnext := a.resolveLaunchExecutable(execSnap, workdir, st.root, &checkEntry{currentTool: ac.toolIdentity}, rcCheck, true)
+	if lcode != "" {
+		cleanup()
+		if cleanupErr != nil {
+			return "", core.NewError("cleanup_unconfirmed", "清理隔离校验目录失败："+cleanupErr.Error()+"；未写入任何授权")
+		}
+		return "", core.NewError(lcode, lnext+"；未写入任何授权")
+	}
 	execRes := a.b.RunProcessExec(core.ExecSpec{
 		Dir: workdir, ScratchRoot: filepath.Join(scratch, "execroot"), Argv: chk.Argv,
 		Timeout: time.Duration(chk.TimeoutSeconds) * time.Second, Grace: 5 * time.Second,
 		MaxStdout: 64 << 20, MaxStderr: 64 << 10, Cancel: cancel,
+		Executable: execPath, ExpectedIdentity: expectedID,
 	})
 	if execRes.CleanupUnconfirmed || execRes.LeftoverDir != "" {
 		cleanup()
@@ -862,7 +956,11 @@ func (a *App) probeExistingJSONCheck(st *interactiveInitState, ac interactiveAut
 	} else if execRes.MissingTool {
 		probeErr = core.NewError("missing_tool", "既有检查 "+chk.ID+" 的命令未找到工具 "+chk.Argv[0]+"；请先安装或修正受信入口后重新运行 xmochi init（不会自动安装）")
 	} else if execRes.StartError != "" || !execRes.HasExit {
-		probeErr = core.NewError("execution_error", "既有检查 "+chk.ID+" 的隔离校验无法启动或未正常退出；未写入任何授权")
+		code := "execution_error"
+		if strings.Contains(execRes.StartError, "untrusted") {
+			code = "untrusted_command"
+		}
+		probeErr = core.NewError(code, "既有检查 "+chk.ID+" 的隔离校验无法启动或未正常退出；未写入任何授权")
 	} else {
 		rep, perr := a.b.ParseReportRaw(execRes.Stdout)
 		if perr != nil {
@@ -908,7 +1006,7 @@ func (a *App) probeExistingJSONCheck(st *interactiveInitState, ac interactiveAut
 	if probeErr != nil {
 		return "", probeErr
 	}
-	if code, next := a.verifyLiveToolAndBinding(st.root, &checkEntry{currentTool: ac.toolIdentity}, &resolvedCheck{Argv: chk.Argv, ToolIdentity: ac.toolIdentity, InputBinding: ac.inputBinding}, true); code != "" {
+	if code, next := a.verifySnapshotToolAndBinding(execSnap, st.root, &checkEntry{currentTool: ac.toolIdentity}, rcCheck, true); code != "" {
 		return "", core.NewError(code, next+"；探测期间工具/输入发生变化，未写入任何授权")
 	}
 	return reportTool, nil

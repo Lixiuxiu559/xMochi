@@ -78,6 +78,7 @@ type TrustCheck struct {
 	InputBinding    map[string]string `json:"inputBinding,omitempty"`
 	ExecutionFiles  map[string]string `json:"executionFiles,omitempty"`
 	Scope           []string          `json:"scope,omitempty"`
+	ProjectMetric   *bool             `json:"projectMetric,omitempty"`
 	Environment     map[string]string `json:"environment,omitempty"`
 	Dependencies    map[string]string `json:"dependencies,omitempty"`
 	Severity        string            `json:"severity,omitempty"`
@@ -272,6 +273,7 @@ type InitOutput struct {
 	Changes    []InitChange `json:"changes"`
 	Gaps       []InitChange `json:"gaps"`
 	Applied    bool         `json:"applied"`
+	Recovered  bool         `json:"recovered,omitempty"`
 }
 
 // PublicError is the minimal output for parse/usage errors.

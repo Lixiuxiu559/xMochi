@@ -18,18 +18,20 @@ type InitRequest struct {
 	ProjectSet  bool
 	ProjectID   string
 	Cancel      <-chan struct{}
+	Recover     bool
 }
 
 type initPlan struct {
-	Adapter        string            `json:"adapter"`
-	Project        string            `json:"project"`
-	ExistingDigest string            `json:"existingDigest"`
-	DesiredDigest  string            `json:"desiredDigest"`
-	Changes        []core.InitChange `json:"changes"`
-	Gaps           []core.InitChange `json:"gaps"`
-	Desired        *core.Config      `json:"desired"`
-	digest         string            `json:"-"`
-	desiredBytes   []byte            `json:"-"`
+	Adapter         string            `json:"adapter"`
+	Project         string            `json:"project"`
+	ExistingDigest  string            `json:"existingDigest"`
+	DesiredDigest   string            `json:"desiredDigest"`
+	Changes         []core.InitChange `json:"changes"`
+	Gaps            []core.InitChange `json:"gaps"`
+	Desired         *core.Config      `json:"desired"`
+	digest          string            `json:"-"`
+	desiredBytes    []byte            `json:"-"`
+	goFormatSkipped []string          `json:"-"`
 }
 
 func deepCopyConfig(c *core.Config) (*core.Config, error) {
@@ -48,10 +50,10 @@ func deepCopyConfig(c *core.Config) (*core.Config, error) {
 }
 
 func (a *App) buildInitPlan(root string, existing *core.Config, existingRaw []byte, existingPresent bool, projectID string) (*initPlan, *core.Error) {
-	return a.buildInitPlanMode(root, existing, existingRaw, existingPresent, projectID, false)
+	return a.buildInitPlanMode(root, existing, existingRaw, existingPresent, projectID, false, nil)
 }
 
-func (a *App) buildInitPlanMode(root string, existing *core.Config, existingRaw []byte, existingPresent bool, projectID string, interactiveGoFormat bool) (*initPlan, *core.Error) {
+func (a *App) buildInitPlanMode(root string, existing *core.Config, existingRaw []byte, existingPresent bool, projectID string, interactiveGoFormat bool, snap *core.Snapshot) (*initPlan, *core.Error) {
 	disc, err := a.b.DiscoverModules(root)
 	if err != nil {
 		return nil, core.NewError(errCode(err), err.Error())
@@ -160,6 +162,7 @@ func (a *App) buildInitPlanMode(root string, existing *core.Config, existingRaw 
 		changes = append(changes, core.InitChange{Module: chk.Module, ID: chk.ID, Action: action, Reason: reason, Required: chk.Required, Next: "保持原配置不变"})
 	}
 	// Add standard template checks only for modules that have no check yet.
+	goFormatSkipped := []string{}
 	for _, m := range desired.Modules {
 		if moduleHasCheck[m.ID] > 0 {
 			continue
@@ -171,7 +174,15 @@ func (a *App) buildInitPlanMode(root string, existing *core.Config, existingRaw 
 		var chk *core.Check
 		var reason, next string
 		if dm.Language == "Go" && interactiveGoFormat {
-			chk = goFormatCheck(dm)
+			cand := goFormatCheck(dm)
+			goFiles, _ := expectedObjects(*cand, snap)
+			if snap != nil && len(goFiles) == 0 {
+				// Recognized Go module without any .go file in scope: do not
+				// generate or authorize an inapplicable root-gofmt check.
+				goFormatSkipped = append(goFormatSkipped, m.ID)
+				continue
+			}
+			chk = cand
 			reason = "模块尚无 Go 格式检查，添加内置 gofmt -l 检查（仅检查 .go 文件；不代替测试/覆盖率）"
 			next = "运行 xmochi init（交互终端）确认授权，或补齐受信策略后运行 xmochi check --full"
 		} else {
@@ -219,7 +230,7 @@ func (a *App) buildInitPlanMode(root string, existing *core.Config, existingRaw 
 	p := &initPlan{
 		Adapter: "xmochi-init/1", Project: projectID, ExistingDigest: existingDigest,
 		DesiredDigest: core.DigestBytes(desiredBytes), Changes: changes, Gaps: gaps,
-		Desired: desired,
+		Desired: desired, goFormatSkipped: append([]string{}, goFormatSkipped...),
 	}
 	pb, _ := json.Marshal(p)
 	p.digest = core.DigestBytes(pb)
@@ -334,8 +345,56 @@ func (a *App) RunInit(req InitRequest) core.InitOutput {
 	out := core.InitOutput{Schema: 1, Command: "init", Run: runID, Status: "incomplete", Exit: 2,
 		Reasons: []string{}, Changes: []core.InitChange{}, Gaps: []core.InitChange{}}
 	root := a.b.Root()
-	if xe := a.recoverPendingInitTransaction(); xe != nil {
-		out.Reasons = []string{xe.Code}
+	recoverGap := func(code, detail, next string) core.InitChange {
+		return core.InitChange{Module: "state", ID: "init-transaction", Action: code, Reason: detail, Required: true, Next: next}
+	}
+	if req.Recover {
+		unlock, lerr := a.acquireStateSessionLock()
+		if lerr != nil {
+			code := errCode(lerr)
+			if code == "lock_busy" {
+				code = "state_busy"
+			}
+			out.Reasons = []string{code}
+			out.Gaps = append(out.Gaps, recoverGap(code, "恢复事务时无法获取共享状态根独占锁："+lerr.Message, "稍后重试 xmochi init --recover；不会自动覆盖其他事务"))
+			return out
+		}
+		defer unlock()
+		present, _, _, jxe := a.inspectPendingInitJournal()
+		if jxe != nil && present {
+			out.Reasons = []string{jxe.Code}
+			out.Gaps = append(out.Gaps, recoverGap(jxe.Code, "待恢复的初始化事务日志无法解析："+jxe.Message, "由维护者检查状态目录中的 "+initJournalRel+" 后重试；未修改任何文件"))
+			return out
+		}
+		if present {
+			if xe := a.recoverPendingInitTransactionLocked(); xe != nil {
+				out.Reasons = []string{xe.Code}
+				out.Gaps = append(out.Gaps, recoverGap(xe.Code, xe.Message, "事务日志已保留，修正冲突或外部修改后重新运行 xmochi init --recover；未覆盖外部新版本"))
+				return out
+			}
+			out.Recovered = true
+		}
+		out.Status = "pass"
+		out.Exit = 0
+		out.Reasons = []string{}
+		return out
+	}
+	// Default preview/apply paths are read-only with respect to a pending init
+	// journal until an explicit recovery action or interactive consent.
+	if present, j, _, jxe := a.inspectPendingInitJournal(); present {
+		code := "state_busy"
+		if jxe != nil {
+			code = jxe.Code
+		}
+		detail := "检测到待恢复的初始化事务日志 " + initJournalRel
+		if j != nil {
+			detail += "（事务根: " + j.Root + "）"
+		}
+		if jxe != nil {
+			detail += "；日志无法解析: " + jxe.Message
+		}
+		out.Reasons = []string{code}
+		out.Gaps = append(out.Gaps, recoverGap(code, detail, "先运行 xmochi init --recover（或在普通 TTY 的 xmochi init 中明确确认恢复）在状态根独占锁内恢复待处理事务，再重新运行 init；默认预览/拒绝/旧 apply 不会自动恢复或写入"))
 		return out
 	}
 	// Validate explicit project option before reading any state.
@@ -382,13 +441,30 @@ func (a *App) RunInit(req InitRequest) core.InitOutput {
 		return a.buildInitPlan(root, cfg2, raw2, present2, project)
 	}
 	if req.ApplyDigest != "" {
-		lockName := "init-" + core.DigestBytes([]byte(root))[:16]
-		unlock, lerr := a.b.AcquireLock(lockName)
+		unlock, lerr := a.acquireStateSessionLock()
 		if lerr != nil {
-			out.Reasons = []string{errCode(lerr)}
+			code := errCode(lerr)
+			if code == "lock_busy" {
+				code = "state_busy"
+			}
+			out.Reasons = []string{code}
+			out.Gaps = append(out.Gaps, recoverGap(code, "无法获取共享状态根写入锁："+lerr.Message, "存在并发的 init 事务或待恢复日志；稍后重试或先运行 xmochi init --recover"))
 			return out
 		}
 		defer unlock()
+		if present, j, _, jxe := a.inspectPendingInitJournal(); present {
+			code := "state_busy"
+			if jxe != nil {
+				code = jxe.Code
+			}
+			detail := "锁内检测到待恢复的初始化事务日志 " + initJournalRel
+			if j != nil {
+				detail += "（事务根: " + j.Root + "）"
+			}
+			out.Reasons = []string{code}
+			out.Gaps = append(out.Gaps, recoverGap(code, detail, "先运行 xmochi init --recover 或交互 init 明确确认恢复；旧 --apply 不会覆盖待恢复事务或自动回滚"))
+			return out
+		}
 		plan, xe := build()
 		if xe != nil {
 			out.Reasons = []string{xe.Code}

@@ -134,6 +134,92 @@ func (e *Env) ScanSealedCandidates(project, producer string) ([]string, error) {
 	return out, nil
 }
 
+// ReadSealedReceiptHistory inspects all sealed receipts for a project and
+// producer without following links. It returns the highest recorded
+// generation and the sorted unique run IDs so a missing registration can be
+// rebuilt with a non-reusable generation while preserving revocation evidence.
+// Any corrupt/unreadable/unsafe history is an error (caller must refuse auto
+// rebuild rather than risk resurrecting an old receipt).
+func (e *Env) ReadSealedReceiptHistory(project, producer string) (int, []string, error) {
+	if !SafeSegment(project) || !SafeSegment(producer) {
+		return 0, nil, xerr("invalid_value", "invalid project or producer segment")
+	}
+	if ok, serr := e.stateDirExistsAndSafe(); serr != nil {
+		return 0, nil, serr
+	} else if !ok {
+		return 0, nil, nil
+	}
+	root := e.SealedRoot(project, producer)
+	if err := e.CheckProtected(root, false); err != nil {
+		if os.IsNotExist(unwrapPathErr(err)) {
+			return 0, nil, nil
+		}
+		return 0, nil, err
+	}
+	fi, err := os.Lstat(root)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return 0, nil, nil
+		}
+		return 0, nil, err
+	}
+	if isLinkOrReparse(fi) || !fi.IsDir() {
+		return 0, nil, xerr("untrusted_receipt", "sealed history root is not a safe directory")
+	}
+	maxGen := 0
+	runSet := map[string]bool{}
+	runs, err := os.ReadDir(root)
+	if err != nil {
+		return 0, nil, err
+	}
+	for _, run := range runs {
+		if !SafeSegment(run.Name()) || run.Type()&os.ModeSymlink != 0 || !run.IsDir() {
+			return 0, nil, xerr("untrusted_receipt", "sealed history contains unexpected entry")
+		}
+		runDir := filepath.Join(root, run.Name())
+		if err := e.CheckProtected(runDir, true); err != nil {
+			return 0, nil, err
+		}
+		checks, cerr := os.ReadDir(runDir)
+		if cerr != nil {
+			return 0, nil, cerr
+		}
+		if len(checks) == 0 {
+			return 0, nil, xerr("untrusted_receipt", "sealed history contains an empty run directory")
+		}
+		for _, chk := range checks {
+			if !SafeSegment(chk.Name()) || chk.Type()&os.ModeSymlink != 0 || !chk.IsDir() {
+				return 0, nil, xerr("untrusted_receipt", "sealed history contains unexpected check entry")
+			}
+			d := filepath.Join(runDir, chk.Name())
+			if err := e.CheckProtected(d, true); err != nil {
+				return 0, nil, err
+			}
+			raw, rerr := readNoSymlink(filepath.Join(d, "receipt.json"), maxJSONBytes)
+			if rerr != nil {
+				return 0, nil, xerr("untrusted_receipt", "sealed history receipt unreadable or missing")
+			}
+			rc, rxe := ParseReceipt(raw)
+			if rxe != nil {
+				return 0, nil, rxe
+			}
+			if rc.Project != project || rc.Producer != producer || rc.Run != run.Name() || rc.Check != chk.Name() || rc.Generation <= 0 {
+				return 0, nil, xerr("untrusted_receipt", "sealed history receipt identity/generation invalid")
+			}
+			if rc.Generation > maxGen {
+				maxGen = rc.Generation
+			}
+			runSet[rc.Run] = true
+		}
+	}
+	outRuns := make([]string, 0, len(runSet))
+	for r := range runSet {
+		outRuns = append(outRuns, r)
+	}
+	sort.Strings(outRuns)
+	return maxGen, outRuns, nil
+}
+
 func parseReceiptTime(s string) (time.Time, bool) {
 	return core.ParseFactTime(s)
 }

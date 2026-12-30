@@ -244,7 +244,7 @@ func gofmtFixHint(path string) string {
 	return "gofmt -w -- " + displayGofmtPath(path)
 }
 
-func (a *App) runGofmtCheck(scratch, workdir string, argvPrefix, files []string, chk core.Check, tool string, timeout time.Duration, cancel <-chan struct{}, authorize func() (bool, string)) gofmtExecResult {
+func (a *App) runGofmtCheck(scratch, workdir string, argvPrefix, files []string, chk core.Check, tool string, timeout time.Duration, cancel <-chan struct{}, authorize func(*core.ExecSpec) (bool, string)) gofmtExecResult {
 	res := gofmtExecResult{started: a.b.ClockNow(), finished: a.b.ClockNow()}
 	if len(files) == 0 {
 		res.primary = "no_applicable_objects"
@@ -265,16 +265,6 @@ func (a *App) runGofmtCheck(scratch, workdir string, argvPrefix, files []string,
 			default:
 			}
 		}
-		if authorize != nil {
-			if ok, reason := authorize(); !ok {
-				res.primary = reason
-				if reason == "" {
-					res.primary = "untrusted_command"
-				}
-				res.finished = a.b.ClockNow()
-				return res
-			}
-		}
 		remaining := time.Until(deadline)
 		if timeout > 0 && remaining <= 0 {
 			res.primary = "timeout"
@@ -287,11 +277,22 @@ func (a *App) runGofmtCheck(scratch, workdir string, argvPrefix, files []string,
 		}
 		args := append(append([]string{}, argvPrefix...), "--")
 		args = append(args, chunk...)
-		execRes := a.b.RunProcessExec(core.ExecSpec{
+		spec := core.ExecSpec{
 			Dir: workdir, ScratchRoot: filepath.Join(scratch, "execroot"), Argv: args,
 			Timeout: chunkTimeout, Grace: 5 * time.Second,
 			MaxStdout: 64 << 20, MaxStderr: 64 << 10, Cancel: cancel,
-		})
+		}
+		if authorize != nil {
+			if ok, reason := authorize(&spec); !ok {
+				res.primary = reason
+				if reason == "" {
+					res.primary = "untrusted_command"
+				}
+				res.finished = a.b.ClockNow()
+				return res
+			}
+		}
+		execRes := a.b.RunProcessExec(spec)
 		res.finished = a.b.ClockNow()
 		primary := ""
 		switch {
@@ -313,7 +314,7 @@ func (a *App) runGofmtCheck(scratch, workdir string, argvPrefix, files []string,
 			primary = "missing_tool"
 			res.next = "未找到 gofmt；请安装 Go 工具链并确保 gofmt 在 PATH 中（不会自动安装），或修正受信 argv 后重试"
 		case execRes.StartError != "":
-			if strings.Contains(execRes.StartError, "escape") || strings.Contains(execRes.StartError, "symlink") || strings.Contains(execRes.StartError, "unsafe") {
+			if strings.Contains(execRes.StartError, "escape") || strings.Contains(execRes.StartError, "symlink") || strings.Contains(execRes.StartError, "unsafe") || strings.Contains(execRes.StartError, "untrusted") {
 				primary = "untrusted_command"
 			} else {
 				primary = "execution_error"

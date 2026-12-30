@@ -162,7 +162,7 @@ func (e *Env) ResolveToolIdentity(root, argv0 string) (*core.ToolIdentity, *core
 	}
 	rfi, err := os.Stat(real)
 	if err != nil || !rfi.Mode().IsRegular() {
-		return nil, xerr("untrusted_command", "executable target is not a regular file")
+		return nil, xerr("untrusted_command", "untrusted executable target is not a regular file")
 	}
 	f, err := os.Open(real)
 	if err != nil {
@@ -179,4 +179,50 @@ func (e *Env) ResolveToolIdentity(root, argv0 string) (*core.ToolIdentity, *core
 		Size: rfi.Size(), ModTimeNanos: rfi.ModTime().UnixNano(),
 		Dev: dev, Ino: ino, Digest: hex.EncodeToString(h.Sum(nil)),
 	}, nil
+}
+
+// verifyExecutableIdentityPath re-checks a resolved executable object right
+// before it is spawned so a path replacement between authorization and start
+// is rejected. It returns a non-empty reason on mismatch.
+func verifyExecutableIdentityPath(path string, expected *core.ToolIdentity) string {
+	if path == "" || expected == nil {
+		return "untrusted executable identity missing"
+	}
+	fi, err := os.Stat(path)
+	if err != nil || !fi.Mode().IsRegular() || !hasExecutablePermission(fi) {
+		return "untrusted executable missing or not executable"
+	}
+	real := path
+	if r, rerr := filepath.EvalSymlinks(path); rerr == nil {
+		real = r
+	}
+	rfi, err := os.Stat(real)
+	if err != nil || !rfi.Mode().IsRegular() {
+		return "untrusted executable target is not a regular file"
+	}
+	f, err := os.Open(real)
+	if err != nil {
+		return "untrusted executable unreadable"
+	}
+	defer f.Close()
+	h := sha256.New()
+	if _, err := io.Copy(h, f); err != nil {
+		return "untrusted executable unreadable"
+	}
+	digest := hex.EncodeToString(h.Sum(nil))
+	dev, ino := fileSystemIdentity(rfi)
+	if expected.RealPath != "" && filepath.Clean(real) != filepath.Clean(expected.RealPath) {
+		return "untrusted executable real path changed"
+	}
+	if uint32(rfi.Mode().Perm()) != expected.Mode || rfi.Size() != expected.Size ||
+		rfi.ModTime().UnixNano() != expected.ModTimeNanos || digest != expected.Digest {
+		return "untrusted executable identity changed"
+	}
+	if expected.Dev != "" && dev != expected.Dev {
+		return "untrusted executable device identity changed"
+	}
+	if expected.Ino != "" && ino != expected.Ino {
+		return "untrusted executable file identity changed"
+	}
+	return ""
 }

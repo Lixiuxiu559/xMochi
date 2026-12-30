@@ -701,7 +701,7 @@ func ParseTrust(raw []byte) (*core.TrustFile, *XError) {
 			if e != nil {
 				return nil, fromSJ(e)
 			}
-			allowed := []string{"argv", "tool", "adapter", "ruleDigest", "profile", "identityVersion", "executionFiles", "scope", "toolIdentity", "inputBinding", "environment", "dependencies", "severity", "required", "tests", "timeoutSeconds", "findingExits", "attachments", "metrics"}
+			allowed := []string{"argv", "tool", "adapter", "ruleDigest", "profile", "identityVersion", "executionFiles", "scope", "projectMetric", "toolIdentity", "inputBinding", "environment", "dependencies", "severity", "required", "tests", "timeoutSeconds", "findingExits", "attachments", "metrics"}
 			if xe := requireKeys(co, cp, allowed, []string{"argv", "tool", "adapter"}); xe != nil {
 				return nil, xe
 			}
@@ -755,6 +755,13 @@ func ParseTrust(raw []byte) (*core.TrustFile, *XError) {
 						return nil, xerr("invalid_value", "trust scope path invalid: "+s)
 					}
 				}
+			}
+			if _, ok := co["projectMetric"]; ok {
+				v, bxe := getBool(co, "projectMetric", cp, false, false)
+				if bxe != nil {
+					return nil, bxe
+				}
+				tc.ProjectMetric = &v
 			}
 			if tv, ok := co["toolIdentity"]; ok {
 				if tc.ToolIdentity, xe = parseToolIdentity(tv, cp+".toolIdentity"); xe != nil {

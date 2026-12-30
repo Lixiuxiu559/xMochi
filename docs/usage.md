@@ -117,7 +117,7 @@ xmochi --json version
 
 自动更新提示（不同于显式 `xmochi update`）：
 
-- 仅在交互终端、且命令为 `init`/`check`/`baseline`/`sonar`/`version`（不带 `--json`）时考虑；`update`、`help`、未知命令、非交互管道/重定向、CI 环境变量非空、`dev`/非语义版本、`XMOCHI_NO_UPDATE_CHECK=1` 均不查询。普通 TTY 交互 `init` 明确屏蔽自动更新提示（避免授权确认前隐式网络请求/缓存写入）；`init` 的 `--preview`/`--apply`/`--help` 及 `check` 等其它合格命令仍按既有规则处理。
+- 仅在交互终端、且命令为 `init`/`check`/`baseline`/`sonar`/`version`（不带 `--json`）时考虑；`update`、`help`、未知命令、非交互管道/重定向、CI 环境变量非空、`dev`/非语义版本、`XMOCHI_NO_UPDATE_CHECK=1` 均不查询。普通 TTY 交互 `init` 与 `init --recover` 明确屏蔽自动更新提示（避免授权确认/恢复前隐式网络请求/缓存写入）；`init` 的 `--preview`/`--apply`/`--help` 及 `check` 等其它合格命令仍按既有规则处理。
 - 每 24 小时最多查询一次公开 Release 元数据（短超时、失败静默）；缓存位于用户缓存目录的 `xmochi/update-check.json`，只保存 `checkedAt` 与可选 `latestVersion`，权限受限；不发送项目路径、配置或凭据。
 - 只有最新正式版语义版本高于当前版本时向 stderr 打印一行提醒并建议运行 `xmochi update`；不自动安装。
 - 可用 `XMOCHI_NO_UPDATE_CHECK=1` 关闭自动提示；测试/隔离环境可用 `XMOCHI_UPDATE_API_URL` 覆盖 Release 元数据地址、`XMOCHI_RELEASE_DOWNLOAD_BASE_URL` 覆盖固定 tag 下载基址。默认地址分别为 `https://api.github.com/repos/Lixiuxiu559/xMochi/releases/latest` 与 `https://github.com/Lixiuxiu559/xMochi/releases/download`。
@@ -139,17 +139,21 @@ xmochi --json version
 xmochi init         # 普通 TTY：扫描并展示计划与授权详情，确认为 y/yes 后一次写入配置与受保护信任/登记
 xmochi check --full # 真实执行（Go 格式检查使用 gofmt -l）
 xmochi update       # 需要时升级已安装的正式版二进制
+xmochi init --recover  # 仅当上次 init 事务中断且提示需要恢复时显式恢复
 ```
 
+- **空 Go 项目与显式骨架选择**：已识别 Go 模块但 scope 内没有任何 `.go` 文件（例如只有 `go.mod`）时，交互 `init` 明确显示“无适用 Go 格式检查”，不生成或授权 `root-gofmt`，不写 trust/registry、不执行工具，并提供“仅生成可编辑骨架”确认（只写项目配置骨架；拒绝/EOF/Ctrl-C 不写）。含 `.go` 的 Go 项目默认交互 `init` 仍只询问是否授权执行 `root-gofmt`（保持两条命令路径），但确认提示同时提供 `s`/`skeleton` 明确选择仅生成可编辑骨架（不改变默认 `y`/`yes` 授权路径；骨架不写 trust/registry、不授权、不执行）。非 Go/已有占位项目骨架路径保持不变。
 - **普通 TTY 交互引导**：当 stdin/stdout 都是 TTY，且未使用 `--json`、`--preview` 或 `--apply` 时，裸 `xmochi init` 进入交互模式（无项目配置时默认取目录名作为项目 ID，也可加 `--project ID`）。确认前只做纯静态工作区扫描、状态读取（trust/registry 反序列化及文件模式/摘要校验）和只读工具解析（PATH/真实路径/stat/SHA-256），不运行 Git、不启动检查工具、不执行探测、不写项目或状态文件、不联网下载或调用远端。屏幕逐项展示精确 `argv`、scope、文件类别、`tool/adapter/profile/ruleDigest`、实际解析的工具身份（路径、真实路径、模式、大小、mtime、设备/inode、SHA-256）、输入绑定（规则/脚本/源文件/argv 工作区路径 → 相对路径、模式与内容摘要）、将写入的绝对路径与内容类别（`.xmochi/project.json`、状态目录 `trust.json`、`registry/<project>/<producer>.json`）、保留的既有 trust/registry/检查和其他项目、配置缺口、需探测的既有 `json-v1` 范围与依据、Sonar 自动上传既有授权提示、缺失工具与边界说明。只有完整一行 `y`/`yes`（必须以换行结束）才继续；默认 No，拒绝、空输入、未换行 EOF、Ctrl-C 或其他回答都不写任何项目/授权文件、不执行工具。交互引导的 `init` 不触发自动更新提示，也不显式查询版本；项目内既有命令的探测副作用见下。
 - **确认与漂移**：确认后，在状态根全局锁内重新读取配置、trust/registry 原始字节与模式、工作区静态快照（含文件模式）和工具身份，并与确认前摘要比较；确认前任何内容/模式/工具或授权文件变化返回 `plan_mismatch`，不写文件并要求重新运行。旧 trust 中未在确认清单展示的检查只保留原样，不会自动并入 registry 或扩大授权；只合并本次逐项展示并确认的本地授权。
 - **只读探测既有 `json-v1`**：已有完整 `argv/report` 但无本机 trust/registry 的 `json-v1` 检查，确认后才在隔离快照工作目录运行一次（不写回执、不改项目配置），验证完整报告、退出码、附件（缺失附件在授权前失败）以及真实执行工具身份/输入绑定；预览明确写出探测范围（该 scope 内由命令 `json-v1` `covered` 声明覆盖）、隔离边界及取消方式。隔离只是快照复制/独立工作目录/事后校验，**不是 OS 安全沙箱**，命令自身可能联网或访问主机其它路径，须在确认前审阅其 `argv`/脚本/规则；Ctrl-C 会取消并回收进程树与临时目录。`tool` 字段取验证后的报告自报值，但受保护授权另行绑定实际解析的工具身份与输入，不只信报告自报字符串。
-- **一次写入与中断安全**：确认后写入在状态根锁内进行，并以 journal `init-transaction.json` 记录旧配置/状态前像，按配置 → registry → trust 顺序原子写入并做父目录 fsync；写入 API 明确回报是否已完成 rename 替换，rename 后目录 fsync 失败也会登记可回滚动作。任一步失败按逆序恢复原字节/模式/不存在状态并清理本次新建空目录，不留下“有 trust 但缺 registry”的半授权；保留其他项目与既有检查授权，已有受保护项幂等不重写。`check` 等读者在 journal 存在且写者持锁时以 `state_busy` 失败关闭，不会观察半提交；进程中断后下次 `init`/`check` 会按 journal 自动回滚并清理 journal。`check` 在启动每个本地检查前及 Go 分块之间重新校验 trust、登记、工具身份与输入；运行中授权、输入或工具变化会停止后续执行，不依赖最终发布校验。`init` 本身不创建或修改 Sonar 自动上传/仓库授权记录或远端状态。
+- **一次写入与中断安全**：确认后写入在状态根独占锁内进行，并以 journal `init-transaction.json` 记录旧配置/状态前像、本事务预期新字节与模式以及写入前已存在目录，按配置 → registry → trust 顺序原子写入并做父目录 fsync；写入 API 明确回报是否已完成 rename 替换，rename 后目录 fsync 失败也会登记可回滚动作。任一步失败按逆序恢复原字节/模式/不存在状态并只清理真正新建的空目录，不留下“有 trust 但缺 registry”的半授权；保留其他项目与既有检查授权，已有受保护项幂等不重写。journal 编码后超过独立安全上限（16 MiB，低于受保护文件 64 MiB 读取上限）时在任何写入前明确拒绝且不改动其他项目/状态。`check` 等读者在 journal 存在且写者持锁时以 `state_busy` 失败关闭，不会观察半提交。
+- **待恢复事务：只读检测、显式恢复与旧 apply 协调**：默认非交互预览（`--json`/`--preview`）、交互 `init` 的确认前/拒绝/EOF/Ctrl-C 以及旧 `--apply` 遇到共享状态根中的待恢复 journal 时只读检测、不写任何项目/trust/registry/日志，返回 `state_busy`（或解析错误）并提示 `xmochi init --recover` 或交互明确确认恢复。只有 `xmochi init --recover` 或交互 `init` 中明确回答 `y/yes` 才在状态根独占锁内恢复；恢复仅回滚当前字节/模式仍等于本事务写入结果的文件（已等于旧值/不存在则跳过），任意外部修改/其他事务更新保留 journal、停止并返回 `rollback_conflict`，不覆盖外部新版本或后续项目更新；恢复完成才删除 journal。旧 `--apply` 使用同一共享状态根独占锁，锁内重读/校验摘要并写配置，与交互事务互不覆盖；干净状态下的 v0.3.0 计划摘要/输出/`--apply` 契约不变。交互与旧 apply 的写者会对短暂共享读锁做有限重试（上限 150ms），独占写者冲突立即失败，不会无限等待。
+- **登记重建保留历史**：登记文件缺失时，若该 project/producer 的 sealed 历史为空，首次建登仍为 generation 1、空 revokedRuns（零手填）；若发现历史封存回执，自动重建读取其最大 generation 与 run，使用高于历史最大值的不可复用新 generation，并把发现的 run 记入 revokedRuns，使旧代次/旧撤销回执均不能复活；历史不可读/损坏/含异常条目时拒绝自动重建并提示维护者处理。已有合法登记仍保留 generation/revokedRuns/禁用状态与 metadata。`init` 本身不创建或修改 Sonar 自动上传/仓库授权记录或远端状态。
 - **保留与拒绝**：已有禁用、profile 不匹配、文件名/身份不匹配、损坏或无法可靠读取的 registry 保留原字节与模式，不自动重启、不重置 `generation`/`revokedRuns`/`checks`、不重建空登记；返回明确原因与维护者修复/重新审阅提示。已有有效 registry 保留其 `generation`/`revokedRuns`/`maxAgeSeconds`/既有 checks，只并入本次确认的检查。已有受信但仅缺 registry 时只补登记，不重写 trust/配置。
 - **Go 格式检查**：已识别 Go 项目且无既有检查时生成可运行 `root-gofmt`（`report:"gofmt-v1"`、`argv:["gofmt","-l"]`、`analysis:"Go"`、`rule:"gofmt"`、`tests:false`、`findingExits:[]`），不生成旧 `argv=null` tests 占位模板，也不声称测试或覆盖率；仅检查 scope 内实际 `.go` 文件，不把非 Go 文件计为覆盖。既有检查（含 `json-v1`、必检测试/覆盖率、`scope`/`argv`/`report`）原样保留。缺少 `gofmt` 时不写文件并给出安装/PATH 下一步，不会自动安装或联网下载。
 - **已有受支持配置的授权引导**：已有可运行 `gofmt-v1` 或完整 `json-v1` 但没有本机 trust/registry 时，交互 `init` 展示既有命令、范围、工具身份与输入绑定并征求意见；Go 格式检查按已知适配器授权，无需探测。已有完整受信检查及有效登记时幂等重入；已有 trust 但仅缺 registry 时只补登记；Sonar 自动上传既有启用授权会在预览中提示将继续按该既有记录自动上传，`init` 不创建/修改/撤销它。
-- **可编辑骨架路线（自定义项目）**：普通 TTY `init` 没有可授权内置入口/完整检查时，显式询问是否仅生成可编辑 `.xmochi/project.json` 骨架；只有完整 `y`/`yes` 才写骨架（同样走状态锁/journal 事务），不执行工具、不生成 trust/registry、不授权，并提示 `尚未就绪` 后以未完成退出 2。维护者补齐自定义规则/脚本/配置后再次运行 `xmochi init`，逐项展示并确认后按需探测、写 trust/registry，再运行 `xmochi check --full`；除业务规则/脚本编辑外无需手填 trust/registry JSON，共至多三条 `xmochi` 命令。
-- **旧非交互契约保留**：`--preview`（只读）、`--apply <planDigest>`（仅写入/规范化 `.xmochi/project.json`，不写 trust/registry、不执行工具）、`--json`、管道/非 TTY 保持 v0.3.0 输出字段、顺序与退出码（含 Go 项目初始化计划摘要兼容），不读取 stdin、不提示。非交互/`--json` 首次接入仍必须用 `--project ID`（缺失返回 `project_required`，非法返回 `invalid_project`，改写已有身份返回 `identity_conflict`）。`--preview` 与 `--apply` 互斥；摘要不匹配返回 `plan_mismatch`/退出 2 且不写文件。Go 项目在 `--apply` 后配置已有可运行 `gofmt-v1` 入口，但仍需通过交互 `init` 或受保护策略完成信任绑定后 `check` 才能执行。
+- **可编辑骨架路线（自定义项目/空 Go 项目）**：普通 TTY `init` 没有可授权内置入口/完整检查，或用户对 Go 项目显式选择 `s`/`skeleton` 时，只生成可编辑 `.xmochi/project.json` 骨架（同样走状态锁/journal 事务），不执行工具、不生成 trust/registry、不授权，并提示 `尚未就绪` 后以未完成退出 2；骨架不包含可运行 `root-gofmt`。维护者补齐自定义规则/脚本/配置后再次运行 `xmochi init`，逐项展示并确认后按需探测、写 trust/registry，再运行 `xmochi check --full`；除业务规则/脚本编辑外无需手填 trust/registry JSON，共至多三条 `xmochi` 命令。
+- **旧非交互契约保留**：`--preview`（只读）、`--apply <planDigest>`（在共享状态根独占锁内仅写入/规范化 `.xmochi/project.json`，不写 trust/registry、不执行工具）、`--json`、管道/非 TTY 保持 v0.3.0 输出字段、顺序与退出码（含 Go 项目初始化计划摘要兼容），不读取 stdin、不提示；存在待恢复 journal 时默认预览/应用只读失败并提示 `init --recover`。非交互/`--json` 首次接入仍必须用 `--project ID`（缺失返回 `project_required`，非法返回 `invalid_project`，改写已有身份返回 `identity_conflict`）。`--preview` 与 `--apply` 互斥；摘要不匹配返回 `plan_mismatch`/退出 2 且不写文件。Go 项目在 `--apply` 后配置已有可运行 `gofmt-v1` 入口，但仍需通过交互 `init` 或受保护策略完成信任绑定后 `check` 才能执行。
 - **状态语义**：非交互预览返回 `status:"pass"`/退出 0 只表示计划生成成功；非 Go 模板仍可能包含 `gaps[].action:"missing_entry"`（必需 `argv`/`report` 缺失），不代表可以检查。`--apply` 若仍有必需缺口，会返回 `status:"incomplete"`/退出 2，即使 `applied:true` 已写入文件。
 - **帮助兼容**：人类文本子命令帮助（`xmochi help init`、`xmochi init --help`）可用且退出 0；`--json` 模式下的 `--help`/`help` 组合保持 v0.3.0 的单一 JSON 输出与退出码语义（例如 `--json init --help` 返回 `usage_error`/退出 2），便于既有调用方解析。
 - 其他缺口动作可见 `conflict`（ID/根路径冲突）、`unknown_module`（未发现可识别项目清单）、`dependency_unknown`、`pending_project` 等；修复方向在每项的 `next` 中。未识别或无可用入口时不伪造检查、不自动授权。
@@ -192,13 +196,14 @@ xmochi update       # 需要时升级已安装的正式版二进制
 | `historyCommits` | 可选维护者背书的完整小写提交 OID 数组（40/64 位十六进制），仅 `baseline propose` 使用；普通 `check` 不依赖 |
 | `checks.<id>` | 受信检查入口绑定：`argv`、`tool`、`adapter`、`ruleDigest`、可选 `toolIdentity`、`inputBinding`、`executionFiles`、`environment`、`dependencies` 以及更严的 `severity`/`required`/`tests`/`timeoutSeconds`/`findingExits`/`attachments`/`metrics` |
 | `checks.<id>.toolIdentity` | 可选实际可执行文件身份：`path`/`realPath`/`mode`/`size`/`modTimeNanos`/`dev`/`ino`/`digest`（SHA-256）；`gofmt-v1` 与交互确认的 `json-v1` 写入，每次启动及每个 Go 分块前重新解析比对，路径/内容/模式替换返回 `untrusted_command` |
-| `checks.<id>.inputBinding` | 可选工作区输入绑定映射：项目相对路径 → `"<mode>:<sha256>"`（规则源、`source`、`inputs`、`argv` 中工作区相对路径）；确认前漂移返回 `plan_mismatch`，运行时内容/执行位变化返回 `untrusted_command` |
+| `checks.<id>.inputBinding` | 可选工作区输入绑定映射：项目相对路径 → `"<mode>:<sha256>"`（规则源、`source`、`inputs`、`argv` 中工作区相对路径）；确认前漂移返回 `plan_mismatch`，运行时按实际物化快照校验（staged 用索引物化字节，不用现场工作区）；内容/执行位/快照不一致返回 `untrusted_command` |
+| `checks.<id>.scope` / `projectMetric` | 新写入的 `json-v1` 受信条目明确保存配置 `scope` 与 `projectMetric` 标志（项目级指标保存 `projectMetric:true` 与空 `scope:[]`）；`check` 校验配置 scope/标志漂移并拒绝旧授权；普通业务文件内容变化不改变授权；旧手写 `json-v1` trust 缺少这两个字段时保持 v0.3.0 兼容语义 |
 
 - 项目配置中的 `argv` 必须与受信 `argv` 完全一致；受信策略只能加严要求，不能削弱。
 - `adapter` 为受信适配器标识：`json@1` 配合 `report:"json-v1"`，或 `gofmt@1` 配合 `report:"gofmt-v1"`；`ruleDigest` 为 64 位小写 SHA-256（交互 `init` 对 Go 格式检查使用内置规则摘要，对 `json-v1` 有规则源时取源文件摘要）；`tool` 为工具标识（生成 Go 格式检查为 `gofmt@1`，既有 `json-v1` 在确认后由隔离校验报告的 `tool` 绑定）。
 - `scope` 为可选受信范围字段（相对路径数组）；`gofmt@1` 检查要求其非空且与项目配置 `scope` 集合完全一致，变化会触发 `untrusted_command`；既有 `json-v1` 信任条目无需该字段，保持原语义。
 - `executionFiles` 是受保护执行清单（键为项目相对斜杠路径或绝对路径，值为完整文件字节的 64 位小写 SHA-256）；**只对 `baseline propose` 必需**，普通 `check` 不要求。清单必须覆盖实际可执行文件/解释器/脚本/配置依赖及 `argv` 中所有路径操作数；缺失、漂移、角色不明、目录操作数等会返回 `untrusted_command` 并停止执行。执行前、复用和保存前都会复核清单与文件内容。
-- `toolIdentity`/`inputBinding` 为新增可选字段：旧手写 `json-v1` trust 条目缺少它们仍按 v0.3.0 语义兼容；交互 `init` 生成或重新确认的条目会写入并在 `check` 启动、复用判定及 Go 分块执行前复核。工具身份或规则/脚本/入口模式漂移必须以 `xmochi init` 重新审阅授权，不能沿用旧授权或旧回执；缺工具时保留原 trust/registry 字节并给出 PATH 提示（有效旧回执在本地工具缺失时仍按回执契约复用，过期回执报 `missing_tool` 而非误报普通 `stale_report`）。
+- `toolIdentity`/`inputBinding`/`scope`/`projectMetric` 为新增可选字段：旧手写 `json-v1` trust 条目缺少它们仍按 v0.3.0 语义兼容；交互 `init` 生成或重新确认的条目会写入并在 `check` 启动、复用判定及 Go 分块执行前复核。相对入口脚本按实际快照模式/摘要（含 staged 索引物化快照）校验并从快照路径启动；启动临界段固定已解析可执行路径与身份，进程启动前再次核对。最新 trust 的 producer 与本次冻结值不一致或对应登记缺失/无效时拒绝启动并给出 `xmochi init` 提示。工具身份或规则/脚本/入口模式/scope 漂移必须以 `xmochi init` 重新审阅授权，不能沿用旧授权或旧回执；缺工具时保留原 trust/registry 字节并给出 PATH 提示（有效旧回执在本地工具缺失时仍按回执契约复用，过期回执报 `missing_tool` 而非误报普通 `stale_report`）。
 - 只读正式基线（`baselinePath`）通常包含 `schema/project/revision/checks[]`，条目身份由路径、对象、表达式、完整控制路径、`identityVersion` 等组成；`check` 只读它，从不写入，候选文件不会自动生效。
 
 `trust.json` 示例（根路径需替换为实际绝对路径）：
@@ -292,7 +297,7 @@ xmochi check --remote-scan --scanner /abs/path/sonar-scanner [--remote-timeout 1
 
 增量模式没有任何变化或可检对象时，不执行任何工具：文本输出会提示“无增量变化，未执行任何检查…首次完整体检请运行 `xmochi check --full`”，JSON 顶层可带可选 `notice` 字段，分项为 `not_applicable`/`none`；此时的 `status:"pass"`/退出 0 只表示本次没有增量检查，不代表首次完整体检已执行，首次完整体检请运行 `xmochi check --full`。
 
-- 运行中的 `check` 在初始预检、每次启动（含 `gofmt` 每个分块）、复用候选验证、写回执前及最终发布前复核，均通过状态根共享读锁读取同一已提交快照的 `trust.json` 与该 producer 登记；存在活动 init 事务/独占锁或未恢复 journal 时以 `state_busy` 失败关闭，不启动后续工具、不封存回执并停止后续检查；事务完成或恢复后新检查正常。
+- 运行中的 `check` 在初始预检、每次启动（含 `gofmt` 每个分块）、复用候选验证及写回执前读取同一已提交快照的 `trust.json` 与该 producer 登记；最终短提交边界在同一状态根共享读锁内再次确认无活动事务/journal、复核最新 trust、每个待提交/已复用项自身 producer 登记的启用/profile/generation/checks/revokedRuns 及本次 run 撤销状态、以及待提交回执的 sealed rename，固定结果所依据的授权快照后再计算最终退出码。写者先取得独占锁时 `check` 返回 `state_busy`、丢弃未发布 staging、不封存并清理；`check` 先取得共享锁时允许按已提交有效授权完成封存，写者随后进入。封存前晚撤销不误通过/不封存；封存后下一次复用仍按最新登记拒绝。共享锁只约束遵循协议的协作写者，外部手工直接编辑状态文件不承诺被锁拦截，但后续检查/恢复仍校验内容与权限。
 
 Go 格式检查（`report:"gofmt-v1"`）的条目行为：
 
@@ -427,7 +432,8 @@ xmochi repo revoke
 | `missing_entry` / `missing_tool` / `untrusted_command` | 项目配置缺入口、工具不可执行、或工作区外受保护策略/根/argv/规则摘要不匹配。`next` 会给出缺口、受保护 `trust.json` 实际路径、应批准的 argv/scope 及 `xmochi init` 引导；缺工具会指出工具名/PATH 且不会自动安装。由维护者在工作区外修复/补齐；不要放宽权限或照抄演示。共享 Worktree 先确认原受信根已 `repo authorize`。 |
 | `untrusted_receipt` / `stale_report` / `baseline_unverified` | 回执或正式基线结构/摘要/输入绑定不可信、过期或登记不匹配（见 README `untrusted_receipt` 说明）。缺/无效/禁用登记会在执行前阻止并显示实际 `registry/<project>/<producer>.json` 路径与原因；核对 trust/项目配置一致性、权限与路径安全，或运行交互 `xmochi init` 重新授权；用当前受信入口重新执行取得新回执，不要复制回执或关闭校验。 |
 | `no_applicable_objects` / `unexpected_exit` / `invalid_report`（Go 格式检查） | Go 格式检查 scope 内没有 `.go` 文件、`gofmt` 非零退出（如语法/IO 错误）或输出无法解析/越界；按 `next` 调整 scope、修复 Go 文件或工具入口后重试，不得到通过结论。 |
-| `state_busy` | 状态根有并发 `init` 事务/锁或待恢复 journal；稍后重试或运行一次 `xmochi check --full`/`xmochi init` 触发自动回滚恢复，不会观察/执行半授权状态。 |
+| `state_busy` | 状态根有并发 `init` 事务/独占锁或待恢复 journal；`check` 在最终边界失败时清理未发布 staging、不封存/不启动后续工具；`init` 默认预览/拒绝只读提示恢复，可运行 `xmochi init --recover` 或交互确认恢复；不会观察/执行半授权状态。 |
+| `rollback_conflict` | 恢复事务时发现 journal 目标当前字节/模式既不是本事务旧值也已不是本事务写入的新值（外部修改或其他事务更新）；保留 journal、停止且不覆盖外部新版本，需维护者核对后重试 `xmochi init --recover`。 |
 | `timeout` / `output_limit` / `process_leak` / `cleanup_unconfirmed` / `canceled` | 工具超时、输出超限、派生子进程未回收、运行副本清理未确认或取消；修复挂起/子进程问题后重试；清理异常会阻断远端上传。 |
 | `scope_incomplete` / `zero_tests` / `tests_missing` / `incomplete_report` / `missing_attachment` / `metric_missing` / `metric_unit_mismatch` / `metric_invalid_limit` / `threshold_failed` | 覆盖/测试/完成标记/附件/指标控件不满足；补齐真实执行证据与正确单位/阈值；`threshold_failed` 为阻断性违规（退出 1），其余通常未完成（退出 2）。 |
 | `input_changed` / `invalid_plan` / `base_unavailable` / `invalid_base` / `git_unavailable` / `git_error` / `index_invalid` / `index_conflict` | 输入或引用在检查期间变化、原计划/基点不可用、非 Git 暂存模式、Git 对象/索引错误；在输入稳定后重新检查，必要时重新生成计划；不要沿用旧门禁。 |

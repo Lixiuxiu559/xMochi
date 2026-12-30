@@ -563,3 +563,126 @@ func TestCLIJSONHelpCompatibilityAndNoticeRender(t *testing.T) {
 		t.Fatalf("renderCheck should render no-increment notice: %s", rendered)
 	}
 }
+
+func TestCLIExternalJSONNoticeNoIncrement(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("POSIX shell/git fixture")
+	}
+	if _, err := exec.LookPath("git"); err != nil {
+		t.Skip("git required")
+	}
+	bin := buildTestBinary(t, "v1.1.0")
+	home := evalTempDir(t)
+	env := testEnv(home, "", "")
+	xdgCfg := filepath.Join(home, "xdgcfg")
+	xdgCache := filepath.Join(home, "xdgcache")
+	env = append(env, "XDG_CONFIG_HOME="+xdgCfg, "XDG_CACHE_HOME="+xdgCache)
+	root := filepath.Join(home, "proj")
+	writeTestFileCLI := func(rel, data string, perm os.FileMode) {
+		p := filepath.Join(root, rel)
+		if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(p, []byte(data), perm); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Chmod(p, perm); err != nil {
+			t.Fatal(err)
+		}
+	}
+	marker := filepath.Join(home, "executed.marker")
+	writeTestFileCLI("src/a.txt", "hello\n", 0o644)
+	writeTestFileCLI("rules/rule.md", "# rule\n", 0o644)
+	script := "#!/bin/sh\necho executed >> " + marker + "\nprintf '%s\\n' '{\"schema\":1,\"complete\":true,\"analysis\":\"Text\",\"rule\":\"demo\",\"version\":\"1\",\"tool\":\"demo@1\",\"environment\":[],\"covered\":[\"src/a.txt\"],\"total\":0,\"findings\":[],\"metrics\":[]}'\n"
+	writeTestFileCLI("tools/check.sh", script, 0o755)
+	ruleDigest := sha256.Sum256([]byte("# rule\n"))
+	ruleHex := hex.EncodeToString(ruleDigest[:])
+	cfg := map[string]any{
+		"schema": 1, "project": "demo", "target": "HEAD",
+		"modules": []any{map[string]any{"id": "root", "root": ".", "dependsOn": []string{}}},
+		"checks": []any{map[string]any{
+			"id": "a", "module": "root", "analysis": "Text", "rule": "demo", "version": "1",
+			"source": "rules/rule.md", "required": true, "scope": []any{"src"},
+			"argv": []any{"/bin/sh", "tools/check.sh"}, "inputs": []any{"tools/check.sh"},
+			"report": "json-v1", "tests": false, "findingExits": []any{}, "severity": "error", "timeoutSeconds": 30,
+		}},
+	}
+	cb, _ := json.MarshalIndent(cfg, "", "  ")
+	writeTestFileCLI(".xmochi/project.json", string(cb)+"\n", 0o644)
+	realRoot, err := filepath.EvalSymlinks(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var state string
+	if runtime.GOOS == "darwin" {
+		state = filepath.Join(home, "Library", "Application Support", "xmochi")
+	} else {
+		state = filepath.Join(xdgCfg, "xmochi")
+	}
+	if err := os.MkdirAll(filepath.Join(state, "registry", "demo"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	trust := map[string]any{
+		"schema": 1,
+		"projects": map[string]any{"demo": map[string]any{
+			"root": realRoot, "producer": "local-runner", "profile": "p", "identityVersion": "1",
+			"checks": map[string]any{"a": map[string]any{
+				"argv": []any{"/bin/sh", "tools/check.sh"}, "tool": "demo@1", "adapter": "json@1", "ruleDigest": ruleHex,
+			}},
+		}},
+	}
+	tb, _ := json.MarshalIndent(trust, "", "  ")
+	if err := os.WriteFile(filepath.Join(state, "trust.json"), append(tb, '\n'), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	reg := `{"schema":1,"project":"demo","producer":"local-runner","generation":1,"enabled":true,"checks":["a"],"profile":"p","maxAgeSeconds":3600,"revokedRuns":[]}` + "\n"
+	if err := os.WriteFile(filepath.Join(state, "registry", "demo", "local-runner.json"), []byte(reg), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	for _, args := range [][]string{{"init", "-q", "--template="}, {"config", "user.name", "t"}, {"config", "user.email", "t@example.invalid"}, {"add", "-A"}, {"commit", "-q", "-m", "fixture"}} {
+		cmd := exec.Command("git", args...)
+		cmd.Dir = root
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("git %v: %v %s", args, err, out)
+		}
+	}
+	// External binary JSON stdout must contain a single object with notice.
+	// Delay the update check via env and clear state/cache isolation.
+	env = append(env, "XMOCHI_NO_UPDATE_CHECK=1")
+	stdout, stderr, code := runTestBinary(t, bin, []string{"--json", "check"}, root, env)
+	if code != 0 || stderr != "" {
+		t.Fatalf("--json check no-increment: code=%d stderr=%q stdout=%q", code, stderr, stdout)
+	}
+	if strings.Count(strings.TrimSpace(stdout), "\n") != 0 {
+		t.Fatalf("--json check must emit one JSON object: %q", stdout)
+	}
+	var doc map[string]any
+	if err := json.Unmarshal([]byte(stdout), &doc); err != nil {
+		t.Fatalf("stdout is not valid JSON: %v %q", err, stdout)
+	}
+	notice, _ := doc["notice"].(string)
+	if !strings.Contains(notice, "无增量变化") || !strings.Contains(notice, "未执行") || !strings.Contains(notice, "xmochi check --full") {
+		t.Fatalf("external JSON stdout missing no-increment notice field: %v", doc)
+	}
+	for _, k := range []string{"schema", "command", "run", "project", "status", "exit", "reasons", "scope", "snapshot", "baseline", "remote", "items"} {
+		if _, ok := doc[k]; !ok {
+			t.Fatalf("existing check JSON field %q missing from external stdout: %v", k, doc)
+		}
+	}
+	items, _ := doc["items"].([]any)
+	if len(items) != 1 {
+		t.Fatalf("expected one item: %v", doc)
+	}
+	it := items[0].(map[string]any)
+	if it["state"] != "not_applicable" || it["source"] != "none" {
+		t.Fatalf("no-increment item must be not_applicable/none: %v", it)
+	}
+	if _, err := os.Stat(marker); !os.IsNotExist(err) {
+		t.Fatal("no-increment check must not execute tool")
+	}
+	// Text output also renders the notice.
+	tOut, tErr, tCode := runTestBinary(t, bin, []string{"check"}, root, env)
+	if tCode != 0 || tErr != "" || !strings.Contains(tOut, "无增量变化") || !strings.Contains(tOut, "xmochi check --full") {
+		t.Fatalf("text no-increment check missing notice: code=%d out=%q err=%q", tCode, tOut, tErr)
+	}
+}

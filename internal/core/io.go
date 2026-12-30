@@ -62,6 +62,17 @@ type ExecSpec struct {
 	// ExtraEnv supplies narrowly scoped variables to this child only. Local
 	// check commands leave it empty; remote scanning uses it for its own token.
 	ExtraEnv []string
+	// Executable, when set by an authorization boundary, fixes the actual
+	// executable path resolved and verified by the caller instead of letting
+	// the process boundary re-resolve argv[0].
+	Executable string
+	// ExpectedIdentity re-checks the fixed executable object immediately
+	// before spawning it.
+	ExpectedIdentity *ToolIdentity
+	// AfterStart is invoked exactly once after the process has started (or
+	// when startup aborts before spawning), releasing any short read lock held
+	// across the authorization/start critical section.
+	AfterStart func()
 }
 
 type ExecResult struct {

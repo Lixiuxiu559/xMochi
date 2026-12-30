@@ -25,6 +25,7 @@ type Backend interface {
 	ParseConfigRaw(raw []byte) (*core.Config, *core.Error)
 	ReadTrust() (*core.TrustFile, []byte, bool, error)
 	ReadTrustedRegistration(project, producer string) (*core.Registration, []byte, bool, error)
+	ReadSealedReceiptHistory(project, producer string) (maxGeneration int, runs []string, err error)
 	ListRegistrationProducers(project string) ([]string, error)
 	ScanSealedCandidates(project, producer string) ([]string, error)
 	LocateCandidate(project, producer, path string) (string, error)

@@ -26,9 +26,9 @@ func main() {
 	os.Exit(code)
 }
 
-// interactiveInitInvocation reports whether this invocation will enter the
-// plain-TTY interactive init flow. Interactive init must not trigger the
-// unrelated automatic update network/cache side effect, even on rejection.
+// interactiveInitInvocation reports whether this invocation is an interactive
+// or explicit-recovery init flow that must not trigger the unrelated automatic
+// update network/cache side effect, even on rejection or recovery.
 func interactiveInitInvocation(args []string) bool {
 	jsonMode := false
 	filtered := make([]string, 0, len(args))
@@ -103,7 +103,7 @@ func run(args []string) int {
 		if errMsg != "" {
 			return usageError(jsonMode, "init", runID, errMsg)
 		}
-		if !jsonMode && !req.PreviewSet && req.ApplyDigest == "" && isTerminalFile(os.Stdin) && isTerminalFile(os.Stdout) {
+		if !jsonMode && !req.PreviewSet && req.ApplyDigest == "" && !req.Recover && isTerminalFile(os.Stdin) && isTerminalFile(os.Stdout) {
 			cancel := make(chan struct{})
 			sigCh := make(chan os.Signal, 1)
 			signal.Notify(sigCh, os.Interrupt, syscall.SIGTERM)
@@ -200,9 +200,13 @@ func parseInit(args []string) (app.InitRequest, string) {
 	var req app.InitRequest
 	preview := false
 	applySet := false
+	recover := false
 	for i := 0; i < len(args); i++ {
 		arg := args[i]
 		switch {
+		case arg == "--recover":
+			recover = true
+			req.Recover = true
 		case arg == "--preview":
 			preview = true
 			req.PreviewSet = true
@@ -235,6 +239,9 @@ func parseInit(args []string) (app.InitRequest, string) {
 	}
 	if preview && applySet {
 		return req, "--preview and --apply are mutually exclusive"
+	}
+	if recover && (preview || applySet) {
+		return req, "--recover cannot be combined with --preview or --apply"
 	}
 	return req, ""
 }
@@ -366,7 +373,7 @@ func usageText() string {
 	return "xmochi " + core.Version + `
 
 Usage:
-  xmochi [--json] init [--preview] [--apply DIGEST] [--project ID]
+  xmochi [--json] init [--preview] [--apply DIGEST] [--project ID] [--recover]
   xmochi [--json] check [--full | --staged | --base REV | --recheck RUN] [--reuse PATH]...
   xmochi [--json] check ... --remote-scan [--scanner ABS] [--remote-timeout DURATION]
   xmochi [--json] baseline propose --history REV --check ID
@@ -380,6 +387,7 @@ Examples:
   xmochi init                         # interactive onboarding in a terminal (confirm to write config/trust/registry)
   xmochi init --project demo          # preview in non-interactive/--json/--preview modes
   xmochi --json init --apply DIGEST --project demo
+  xmochi init --recover               # explicitly recover a pending init transaction journal
   xmochi check --full                 # run trusted checks (Go format checks use gofmt -l)
   xmochi update                       # upgrade the installed release binary
 
@@ -393,7 +401,7 @@ func commandHelp(cmd string) (string, bool) {
 		return "xmochi " + core.Version + ` init
 
 Usage:
-  xmochi [--json] init [--preview] [--apply DIGEST] [--project ID]
+  xmochi [--json] init [--preview] [--apply DIGEST] [--project ID] [--recover]
 
 In a terminal (stdin/stdout TTY), plain ` + "`xmochi init`" + ` scans the project, shows the
 configuration and authorization plan (exact argv, scope, tool, adapter, absolute
@@ -408,8 +416,18 @@ Non-interactive, --json and --preview keep the existing read-only preview.
 and never runs checks. Missing gofmt is reported with a next step; nothing is
 installed automatically.
 
+When a pending init transaction journal exists, preview/rejection/--json/--apply
+are read-only and report state_busy with a recovery hint; run
+` + "`xmochi init --recover`" + ` (or confirm recovery interactively in a TTY) to restore
+only files still matching that transaction's expected bytes/modes. A recognized
+Go module without any .go files does not get an inapplicable root-gofmt entry;
+plain interactive init offers an editable skeleton instead. Normal Go projects
+with .go files keep the default two-command path and also accept explicit
+skeleton input to write only an editable config skeleton without authorization.
+
 Examples:
   xmochi init
+  xmochi init --recover
   xmochi init --project demo
   xmochi --json init --preview --project demo
   xmochi --json init --apply <planDigest> --project demo
@@ -483,6 +501,9 @@ func renderInit(o core.InitOutput) string {
 	var b strings.Builder
 	fmt.Fprintf(&b, "init %s · project %s · %s · exit %d\n", o.Run, jsonVal(o.Project), o.Status, o.Exit)
 	fmt.Fprintf(&b, "planDigest %s · applied %v\n", jsonVal(o.PlanDigest), o.Applied)
+	if o.Recovered {
+		fmt.Fprintln(&b, "recovered: 已恢复待处理的 init 事务并清理事务日志")
+	}
 	if len(o.Reasons) > 0 {
 		fmt.Fprintf(&b, "reasons: %s\n", strings.Join(o.Reasons, ", "))
 	}

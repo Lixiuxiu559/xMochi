@@ -24,12 +24,23 @@ type committedAuthState struct {
 // lock and journal commit point as interactive init; an active or unrecovered
 // transaction fails closed with state_busy instead of exposing a cross-file
 // mixed state. The lock is released before returning.
-func (a *App) readCommittedAuthState(project, producer string) (*committedAuthState, *core.Error) {
+func (a *App) acquireCommittedAuthState(project, producer string) (*committedAuthState, func(), *core.Error) {
 	unlock, lerr := a.b.AcquireSharedLock(a.stateRootLockName())
 	if lerr != nil {
-		return nil, core.NewError("state_busy", "共享状态根读锁不可用（可能有活动 init 独占事务）："+errCode(lerr)+"；无法确认授权已提交视图，拒绝启动或发布检查结果，请稍后重试")
+		return nil, nil, core.NewError("state_busy", "共享状态根读锁不可用（可能有活动 init 独占事务）："+errCode(lerr)+"；无法确认授权已提交视图，拒绝启动或发布检查结果，请稍后重试")
 	}
-	defer unlock()
+	st, xe := a.readCommittedAuthStateHeld(project, producer)
+	if xe != nil {
+		unlock()
+		return nil, nil, xe
+	}
+	return st, unlock, nil
+}
+
+// readCommittedAuthStateHeld assumes the caller already holds the shared
+// state-root read lock and reads one committed trust+registration snapshot
+// without re-acquiring the lock.
+func (a *App) readCommittedAuthStateHeld(project, producer string) (*committedAuthState, *core.Error) {
 	raw, jpresent, jerr := a.b.ReadStateFileRaw(initJournalRel)
 	if jerr != nil {
 		return nil, core.NewError("state_busy", "无法确认初始化事务日志状态（"+errCode(jerr)+"）："+jerr.Error()+"；拒绝在授权状态未确认时继续")
@@ -43,6 +54,15 @@ func (a *App) readCommittedAuthState(project, producer string) (*committedAuthSt
 	if producer != "" {
 		st.Reg, st.RegRaw, st.RegPresent, st.RegErr = a.b.ReadTrustedRegistration(project, producer)
 	}
+	return st, nil
+}
+
+func (a *App) readCommittedAuthState(project, producer string) (*committedAuthState, *core.Error) {
+	st, unlock, xe := a.acquireCommittedAuthState(project, producer)
+	if xe != nil {
+		return nil, xe
+	}
+	defer unlock()
 	return st, nil
 }
 

@@ -1,6 +1,7 @@
 package app
 
 import (
+	"bytes"
 	"encoding/json"
 	"fmt"
 	"os"
@@ -15,21 +16,37 @@ import (
 
 const initJournalRel = "init-transaction.json"
 
+// Independent safety cap for the encoded transaction journal. It stays well
+// below the generic protected-file read limit (64 MiB) so a journal written by
+// commit is always readable by recovery.
+const initJournalMaxBytes = 16 << 20
+
+// initStateLockAttemptHook is a package-internal deterministic test seam for
+// observing exclusive state-root lock contention without sleeps.
+var initStateLockAttemptHook func(attempt int, busy bool)
+
 type initJournalStateFile struct {
-	Rel     string `json:"rel"`
-	Existed bool   `json:"existed"`
-	Mode    uint32 `json:"mode,omitempty"`
-	Data    []byte `json:"data,omitempty"`
+	Rel          string   `json:"rel"`
+	Existed      bool     `json:"existed"`
+	Mode         uint32   `json:"mode,omitempty"`
+	Data         []byte   `json:"data,omitempty"`
+	NewData      []byte   `json:"newData"`
+	NewMode      uint32   `json:"newMode,omitempty"`
+	ExistingDirs []string `json:"existingDirs,omitempty"`
 }
 
 type initJournal struct {
-	Schema        int                    `json:"schema"`
-	Root          string                 `json:"root"`
-	ConfigRel     string                 `json:"configRel"`
-	ConfigExisted bool                   `json:"configExisted"`
-	ConfigMode    uint32                 `json:"configMode,omitempty"`
-	ConfigData    []byte                 `json:"configData,omitempty"`
-	StateFiles    []initJournalStateFile `json:"stateFiles"`
+	Schema            int                    `json:"schema"`
+	Root              string                 `json:"root"`
+	ConfigRel         string                 `json:"configRel"`
+	ConfigExisted     bool                   `json:"configExisted"`
+	ConfigMode        uint32                 `json:"configMode,omitempty"`
+	ConfigData        []byte                 `json:"configData,omitempty"`
+	ConfigChanged     bool                   `json:"configChanged,omitempty"`
+	ConfigNewData     []byte                 `json:"configNewData,omitempty"`
+	ConfigNewMode     uint32                 `json:"configNewMode,omitempty"`
+	ConfigDirsExisted []string               `json:"configDirsExisted,omitempty"`
+	StateFiles        []initJournalStateFile `json:"stateFiles"`
 }
 
 func parseInitJournal(raw []byte) (*initJournal, *core.Error) {
@@ -44,8 +61,141 @@ func parseInitJournal(raw []byte) (*initJournal, *core.Error) {
 		if sf.Rel == "" || sf.Rel == initJournalRel || !safeRelPath(sf.Rel) {
 			return nil, core.NewError("state_error", "初始化事务日志状态路径无效")
 		}
+		for _, d := range sf.ExistingDirs {
+			if d == "" || d == "." || !safeRelPath(d) {
+				return nil, core.NewError("state_error", "初始化事务日志已存在目录路径无效")
+			}
+		}
+	}
+	for _, d := range j.ConfigDirsExisted {
+		if d == "" || d == "." || !safeRelPath(d) {
+			return nil, core.NewError("state_error", "初始化事务日志配置目录路径无效")
+		}
 	}
 	return &j, nil
+}
+
+func (a *App) inspectPendingInitJournal() (bool, *initJournal, []byte, *core.Error) {
+	raw, present, err := a.b.ReadStateFileRaw(initJournalRel)
+	if err != nil {
+		return false, nil, nil, core.NewError(errCode(err), "读取初始化事务日志失败："+err.Error())
+	}
+	if !present {
+		return false, nil, nil, nil
+	}
+	j, xe := parseInitJournal(raw)
+	if xe != nil {
+		return true, nil, raw, xe
+	}
+	return true, j, raw, nil
+}
+
+func newStateFileExistedDirs(stateRoot, rel string) []string {
+	dir := path.Dir(rel)
+	if dir == "." || dir == "/" || dir == "" {
+		return nil
+	}
+	segments := strings.Split(dir, "/")
+	var out []string
+	curRel := ""
+	for _, seg := range segments {
+		if seg == "" || seg == "." {
+			continue
+		}
+		if curRel == "" {
+			curRel = seg
+		} else {
+			curRel += "/" + seg
+		}
+		fi, err := os.Lstat(filepath.Join(stateRoot, filepath.FromSlash(curRel)))
+		if err == nil && fi.IsDir() && !isLinkOrReparse(fi) {
+			out = append(out, curRel)
+		}
+	}
+	return out
+}
+
+func newWorkspaceExistedDirs(root, rel string) []string {
+	dir := path.Dir(strings.ReplaceAll(filepath.ToSlash(rel), "\\", "/"))
+	if dir == "." || dir == "/" || dir == "" {
+		return nil
+	}
+	segments := strings.Split(dir, "/")
+	var out []string
+	curRel := ""
+	for _, seg := range segments {
+		if seg == "" || seg == "." {
+			continue
+		}
+		if curRel == "" {
+			curRel = seg
+		} else {
+			curRel += "/" + seg
+		}
+		fi, err := os.Lstat(filepath.Join(root, filepath.FromSlash(curRel)))
+		if err == nil && fi.IsDir() && !isLinkOrReparse(fi) {
+			out = append(out, curRel)
+		}
+	}
+	return out
+}
+
+func isLinkOrReparse(fi os.FileInfo) bool {
+	return fi != nil && fi.Mode()&os.ModeSymlink != 0
+}
+
+func (a *App) removeNewStateParentDirs(rel string, existing []string) {
+	existingSet := map[string]bool{}
+	for _, d := range existing {
+		existingSet[d] = true
+	}
+	dir := path.Dir(rel)
+	if dir == "." || dir == "/" || dir == "" {
+		return
+	}
+	stateRoot := filepath.Clean(a.b.StatePath())
+	if real, err := filepath.EvalSymlinks(stateRoot); err == nil {
+		stateRoot = real
+	}
+	curRel := dir
+	var dirs []string
+	for curRel != "." && curRel != "/" && curRel != "" {
+		if existingSet[curRel] {
+			break
+		}
+		dirs = append(dirs, filepath.Join(stateRoot, filepath.FromSlash(curRel)))
+		next := path.Dir(curRel)
+		if next == curRel {
+			break
+		}
+		curRel = next
+	}
+	a.b.RemoveEmptyDirs(dirs)
+}
+
+func (a *App) removeNewWorkspaceParentDirs(root, rel string, existing []string) {
+	existingSet := map[string]bool{}
+	for _, d := range existing {
+		existingSet[d] = true
+	}
+	dir := path.Dir(strings.ReplaceAll(filepath.ToSlash(rel), "\\", "/"))
+	if dir == "." || dir == "/" || dir == "" {
+		return
+	}
+	curRel := dir
+	var dirs []string
+	for curRel != "." && curRel != "/" && curRel != "" {
+		if existingSet[curRel] {
+			break
+		}
+		dirs = append(dirs, filepath.Join(root, filepath.FromSlash(curRel)))
+		next := path.Dir(curRel)
+		if next == curRel {
+			break
+		}
+		curRel = next
+	}
+	a.b.RemoveEmptyDirs(dirs)
 }
 
 func (a *App) stateRootLockName() string {
@@ -59,14 +209,22 @@ func (a *App) stateRootLockName() string {
 func (a *App) acquireStateSessionLock() (func(), *core.Error) {
 	name := a.stateRootLockName()
 	deadline := time.Now().Add(150 * time.Millisecond)
+	attempt := 0
 	for {
 		unlock, err := a.b.AcquireLock(name)
 		if err == nil {
+			if initStateLockAttemptHook != nil {
+				initStateLockAttemptHook(attempt, false)
+			}
 			return unlock, nil
 		}
 		if errCode(err) != "lock_busy" {
 			return nil, core.NewError(errCode(err), "无法获取共享状态根锁："+err.Error())
 		}
+		if initStateLockAttemptHook != nil {
+			initStateLockAttemptHook(attempt, true)
+		}
+		attempt++
 		// If a shared lock can still be taken, the current holder is only a
 		// short-lived committed-state reader, not another exclusive writer.
 		// Retry briefly for readers; exclusive writers fail immediately so
@@ -142,10 +300,106 @@ func (a *App) removeEmptyStateParents(rel string) {
 }
 
 func (a *App) rollbackInitJournal(j *initJournal) *core.Error {
+	// Validate every target against the transaction's old/new bytes and modes
+	// before touching any file. If any target was externally modified or
+	// belongs to a newer transaction, keep the journal and report a conflict
+	// without overwriting unrelated updates.
+	stateActions := make([]int, len(j.StateFiles)) // 0 skip, 1 restore old, 2 remove new
+	for i, sf := range j.StateFiles {
+		cur, present, err := a.b.ReadStateFileRaw(sf.Rel)
+		if err != nil {
+			return core.NewError("rollback_conflict", "无法读取事务目标 "+sf.Rel+"（"+errCode(err)+"）；保留事务日志 "+initJournalRel+"，未覆盖任何文件")
+		}
+		var curPerm os.FileMode
+		if present {
+			m, mp, merr := a.b.StatStateFileMode(sf.Rel)
+			if merr != nil || !mp {
+				return core.NewError("rollback_conflict", "无法确认事务目标 "+sf.Rel+" 的权限；保留事务日志 "+initJournalRel+"，未覆盖任何文件")
+			}
+			curPerm = m.Perm()
+		}
+		oldPerm := os.FileMode(sf.Mode).Perm()
+		if oldPerm == 0 {
+			oldPerm = 0o600
+		}
+		newPerm := os.FileMode(sf.NewMode).Perm()
+		if newPerm == 0 {
+			newPerm = oldPerm
+		}
+		if sf.Existed {
+			if present && bytes.Equal(cur, sf.Data) && curPerm == oldPerm {
+				stateActions[i] = 0
+				continue
+			}
+			if present && bytes.Equal(cur, sf.NewData) && curPerm == newPerm {
+				stateActions[i] = 1
+				continue
+			}
+			return core.NewError("rollback_conflict", "事务目标 "+sf.Rel+" 已被外部修改或不属于该事务版本；保留事务日志 "+initJournalRel+"，未覆盖任何文件")
+		}
+		if !present {
+			stateActions[i] = 0
+			continue
+		}
+		if present && bytes.Equal(cur, sf.NewData) && curPerm == newPerm {
+			stateActions[i] = 2
+			continue
+		}
+		return core.NewError("rollback_conflict", "事务目标 "+sf.Rel+" 已被外部修改或不属于该事务版本；保留事务日志 "+initJournalRel+"，未覆盖任何文件")
+	}
+	configAction := 0 // 0 skip, 1 restore old, 2 remove new
+	configOldPerm := os.FileMode(j.ConfigMode).Perm()
+	if configOldPerm == 0 {
+		configOldPerm = 0o644
+	}
+	configNewPerm := os.FileMode(j.ConfigNewMode).Perm()
+	if configNewPerm == 0 {
+		configNewPerm = configOldPerm
+	}
+	if j.ConfigChanged {
+		_, cur, present, rerr := a.b.ReadConfig(j.Root)
+		if rerr != nil && present {
+			return core.NewError("rollback_conflict", "项目配置 "+j.ConfigRel+" 无法安全读取；保留事务日志 "+initJournalRel+"，未覆盖任何文件")
+		}
+		if rerr != nil && !present {
+			// ReadConfig can fail while config exists with invalid JSON; verify
+			// presence via mode stat before treating it as absent.
+			_, mp, merr := a.b.StatWorkspaceFileMode(j.Root, j.ConfigRel)
+			if merr != nil || mp {
+				return core.NewError("rollback_conflict", "项目配置 "+j.ConfigRel+" 已被外部修改；保留事务日志 "+initJournalRel+"，未覆盖任何文件")
+			}
+		}
+		var curPerm os.FileMode
+		if present {
+			m, mp, merr := a.b.StatWorkspaceFileMode(j.Root, j.ConfigRel)
+			if merr != nil || !mp {
+				return core.NewError("rollback_conflict", "无法确认项目配置权限；保留事务日志 "+initJournalRel+"，未覆盖任何文件")
+			}
+			curPerm = m.Perm()
+		}
+		if j.ConfigExisted {
+			if present && bytes.Equal(cur, j.ConfigData) && curPerm == configOldPerm {
+				configAction = 0
+			} else if present && bytes.Equal(cur, j.ConfigNewData) && curPerm == configNewPerm {
+				configAction = 1
+			} else {
+				return core.NewError("rollback_conflict", "项目配置 "+j.ConfigRel+" 已被外部修改或不属于该事务版本；保留事务日志 "+initJournalRel+"，未覆盖任何文件")
+			}
+		} else {
+			if !present {
+				configAction = 0
+			} else if bytes.Equal(cur, j.ConfigNewData) && curPerm == configNewPerm {
+				configAction = 2
+			} else {
+				return core.NewError("rollback_conflict", "项目配置 "+j.ConfigRel+" 已被外部修改或不属于该事务版本；保留事务日志 "+initJournalRel+"，未覆盖任何文件")
+			}
+		}
+	}
 	var errs []string
 	for i := len(j.StateFiles) - 1; i >= 0; i-- {
 		sf := j.StateFiles[i]
-		if sf.Existed {
+		switch stateActions[i] {
+		case 1:
 			perm := os.FileMode(sf.Mode).Perm()
 			if perm == 0 {
 				perm = 0o600
@@ -153,27 +407,26 @@ func (a *App) rollbackInitJournal(j *initJournal) *core.Error {
 			if _, _, err := a.b.WriteStateFileStatus(sf.Rel, sf.Data, perm); err != nil {
 				errs = append(errs, sf.Rel+": "+err.Error())
 			}
-		} else {
+		case 2:
 			if err := a.b.RemoveStateFile(sf.Rel); err != nil {
 				errs = append(errs, sf.Rel+": "+err.Error())
 			} else {
-				a.removeEmptyStateParents(sf.Rel)
+				a.removeNewStateParentDirs(sf.Rel, sf.ExistingDirs)
 			}
 		}
 	}
-	if j.ConfigExisted {
-		perm := os.FileMode(j.ConfigMode).Perm()
-		if perm == 0 {
-			perm = 0o644
-		}
-		if _, _, err := a.b.WriteProjectFileStatus(j.Root, j.ConfigRel, j.ConfigData, perm); err != nil {
-			errs = append(errs, j.ConfigRel+": "+err.Error())
-		}
-	} else {
-		if err := a.b.RemoveWorkspaceFile(j.Root, j.ConfigRel); err != nil {
-			errs = append(errs, j.ConfigRel+": "+err.Error())
-		} else {
-			a.b.RemoveEmptyDirs([]string{filepath.Join(j.Root, filepath.Dir(filepath.FromSlash(j.ConfigRel)))})
+	if j.ConfigChanged {
+		switch configAction {
+		case 1:
+			if _, _, err := a.b.WriteProjectFileStatus(j.Root, j.ConfigRel, j.ConfigData, configOldPerm); err != nil {
+				errs = append(errs, j.ConfigRel+": "+err.Error())
+			}
+		case 2:
+			if err := a.b.RemoveWorkspaceFile(j.Root, j.ConfigRel); err != nil {
+				errs = append(errs, j.ConfigRel+": "+err.Error())
+			} else {
+				a.removeNewWorkspaceParentDirs(j.Root, j.ConfigRel, j.ConfigDirsExisted)
+			}
 		}
 	}
 	if len(errs) > 0 {
@@ -428,35 +681,54 @@ func (a *App) commitInteractiveInit(st *interactiveInitState, authRequired bool)
 			return core.NewError("write_failed", "生成的 registry 未通过校验："+pxe.Message)
 		}
 	}
-	j := &initJournal{Schema: 1, Root: st.root, ConfigRel: ".xmochi/project.json", StateFiles: []initJournalStateFile{}}
+	configRel := ".xmochi/project.json"
+	j := &initJournal{Schema: 1, Root: st.root, ConfigRel: configRel, StateFiles: []initJournalStateFile{}}
 	j.ConfigExisted = st.cfgPres
 	j.ConfigMode = uint32(st.cfgMode.Perm())
 	j.ConfigData = append([]byte{}, st.cfgRaw...)
-	stateBackups := map[string]appliedInitWrite{}
+	if st.writeConfig {
+		perm := st.cfgMode.Perm()
+		if !st.cfgPres || perm == 0 {
+			perm = 0o644
+		}
+		j.ConfigChanged = true
+		j.ConfigNewData = append([]byte{}, st.plan.desiredBytes...)
+		j.ConfigNewMode = uint32(perm)
+		j.ConfigDirsExisted = newWorkspaceExistedDirs(st.root, configRel)
+	}
 	if writeReg {
-		j.StateFiles = append(j.StateFiles, initJournalStateFile{Rel: st.regRel, Existed: st.regPres, Mode: uint32(st.regMode.Perm()), Data: append([]byte{}, st.regRaw...)})
 		perm := st.regMode.Perm()
 		if perm == 0 {
 			perm = 0o600
 		}
-		stateBackups[st.regRel] = appliedInitWrite{rel: st.regRel, existed: st.regPres, mode: perm, data: append([]byte{}, st.regRaw...)}
+		j.StateFiles = append(j.StateFiles, initJournalStateFile{
+			Rel: st.regRel, Existed: st.regPres, Mode: uint32(st.regMode.Perm()), Data: append([]byte{}, st.regRaw...),
+			NewData: append([]byte{}, st.regBytes...), NewMode: uint32(perm),
+			ExistingDirs: newStateFileExistedDirs(a.b.StatePath(), st.regRel),
+		})
 	}
 	if writeTrust {
-		j.StateFiles = append(j.StateFiles, initJournalStateFile{Rel: "trust.json", Existed: st.trPres, Mode: uint32(st.trMode.Perm()), Data: append([]byte{}, st.trRaw...)})
 		perm := st.trMode.Perm()
 		if perm == 0 {
 			perm = 0o600
 		}
-		stateBackups["trust.json"] = appliedInitWrite{rel: "trust.json", existed: st.trPres, mode: perm, data: append([]byte{}, st.trRaw...)}
+		j.StateFiles = append(j.StateFiles, initJournalStateFile{
+			Rel: "trust.json", Existed: st.trPres, Mode: uint32(st.trMode.Perm()), Data: append([]byte{}, st.trRaw...),
+			NewData: append([]byte{}, st.trustBytes...), NewMode: uint32(perm),
+			ExistingDirs: newStateFileExistedDirs(a.b.StatePath(), "trust.json"),
+		})
 	}
 	jb, jerr := json.MarshalIndent(j, "", "  ")
 	if jerr != nil {
 		return core.NewError("write_failed", "无法序列化初始化事务日志："+jerr.Error())
 	}
-	if _, _, werr := a.b.WriteStateFileStatus(initJournalRel, append(jb, '\n'), 0o600); werr != nil {
+	encodedJournal := append(jb, '\n')
+	if len(encodedJournal) > initJournalMaxBytes {
+		return core.NewError("write_failed", fmt.Sprintf("初始化事务日志编码后 %d 字节超过安全上限 %d 字节；未写入任何项目或授权文件", len(encodedJournal), initJournalMaxBytes))
+	}
+	if _, _, werr := a.b.WriteStateFileStatus(initJournalRel, encodedJournal, 0o600); werr != nil {
 		return core.NewError("write_failed", "无法创建初始化事务日志："+werr.Error()+"；未写入任何目标文件")
 	}
-	var applied []appliedInitWrite
 	hook := func(label string) error {
 		if initInteractiveWriteHook != nil {
 			return initInteractiveWriteHook(label)
@@ -473,18 +745,17 @@ func (a *App) commitInteractiveInit(st *interactiveInitState, authRequired bool)
 		return nil
 	}
 	fail := func(code, msg string) *core.Error {
-		rbErr := a.rollbackAppliedInitWrites(st.root, applied)
-		if rbErr != nil {
-			return core.NewError("rollback_failed", msg+"；回滚失败（事务日志保留于 "+initJournalRel+"）："+rbErr.Error())
-		}
-		if jrErr := a.b.RemoveStateFile(initJournalRel); jrErr != nil {
-			return core.NewError("rollback_failed", msg+"；已回滚但清理事务日志失败（"+initJournalRel+"）："+jrErr.Error())
+		rbXE := a.rollbackInitJournal(j)
+		if rbXE != nil {
+			if rbXE.Code == "rollback_conflict" {
+				return core.NewError("rollback_conflict", msg+"；"+rbXE.Message)
+			}
+			return core.NewError("rollback_failed", msg+"；回滚失败（事务日志保留于 "+initJournalRel+"）："+rbXE.Message)
 		}
 		return core.NewError(code, msg+"；已回滚到写入前状态")
 	}
 	// Write config first.
 	if st.writeConfig {
-		configRel := ".xmochi/project.json"
 		perm := st.cfgMode.Perm()
 		if !st.cfgPres || perm == 0 {
 			perm = 0o644
@@ -492,12 +763,7 @@ func (a *App) commitInteractiveInit(st *interactiveInitState, authRequired bool)
 		if err := hook(configRel); err != nil {
 			return fail("write_failed", "写入 .xmochi/project.json 失败："+err.Error())
 		}
-		created, replaced, werr := a.b.WriteProjectFileStatus(st.root, configRel, st.plan.desiredBytes, perm)
-		if replaced {
-			applied = append(applied, appliedInitWrite{isConfig: true, rel: configRel, existed: st.cfgPres, mode: st.cfgMode, data: append([]byte{}, st.cfgRaw...), created: created})
-		} else {
-			a.b.RemoveEmptyDirs(created)
-		}
+		_, replaced, werr := a.b.WriteProjectFileStatus(st.root, configRel, st.plan.desiredBytes, perm)
 		if werr != nil {
 			return fail("write_failed", "写入 .xmochi/project.json 失败："+werr.Error())
 		}
@@ -513,14 +779,7 @@ func (a *App) commitInteractiveInit(st *interactiveInitState, authRequired bool)
 		if perm == 0 {
 			perm = 0o600
 		}
-		created, replaced, werr := a.b.WriteStateFileStatus(st.regRel, st.regBytes, perm)
-		if replaced {
-			u := stateBackups[st.regRel]
-			u.created = created
-			applied = append(applied, u)
-		} else {
-			a.b.RemoveEmptyDirs(created)
-		}
+		_, replaced, werr := a.b.WriteStateFileStatus(st.regRel, st.regBytes, perm)
 		if werr != nil {
 			return fail("write_failed", "写入生产者登记失败："+werr.Error())
 		}
@@ -536,14 +795,7 @@ func (a *App) commitInteractiveInit(st *interactiveInitState, authRequired bool)
 		if perm == 0 {
 			perm = 0o600
 		}
-		created, replaced, werr := a.b.WriteStateFileStatus("trust.json", st.trustBytes, perm)
-		if replaced {
-			u := stateBackups["trust.json"]
-			u.created = created
-			applied = append(applied, u)
-		} else {
-			a.b.RemoveEmptyDirs(created)
-		}
+		_, replaced, werr := a.b.WriteStateFileStatus("trust.json", st.trustBytes, perm)
 		if werr != nil {
 			return fail("write_failed", "写入 trust.json 失败："+werr.Error())
 		}

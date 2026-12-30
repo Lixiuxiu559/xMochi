@@ -3,6 +3,7 @@ package app
 import (
 	"encoding/json"
 	"path"
+	"path/filepath"
 	"sort"
 	"strings"
 
@@ -207,4 +208,166 @@ func (a *App) verifyLiveToolAndBinding(root string, ce *checkEntry, rc *resolved
 		return "untrusted_command", "工具在运行期间发生身份变化：已停止后续启动；请重新运行 xmochi init 审阅授权后再检查"
 	}
 	return "", ""
+}
+
+// workspaceRelativeEntry reports whether argv0 denotes a workspace-relative
+// executable (contains a path separator and is not absolute).
+func workspaceRelativeEntry(argv0 string) (string, bool) {
+	if argv0 == "" || filepath.IsAbs(argv0) || strings.HasPrefix(argv0, "/") {
+		return "", false
+	}
+	if !strings.ContainsAny(argv0, "/\\") {
+		return "", false
+	}
+	clean := path.Clean(strings.ReplaceAll(argv0, "\\", "/"))
+	return clean, true
+}
+
+// verifyInputBindingSnapshot verifies a trusted binding against the exact
+// captured snapshot that will be materialized, never the live workspace.
+func verifyInputBindingSnapshot(snap *core.Snapshot, binding map[string]string) (string, string) {
+	if len(binding) == 0 {
+		return "", ""
+	}
+	if snap == nil {
+		return "untrusted_command", "授权快照缺失，无法校验受信输入；请重新运行 xmochi init 审阅授权"
+	}
+	keys := make([]string, 0, len(binding))
+	for k := range binding {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	for _, rel := range keys {
+		wantMode, wantDigest, ok := core.ParseInputBindingValue(binding[rel])
+		if !ok {
+			return "untrusted_command", "受信输入绑定值无效: " + rel + "；请重新运行 xmochi init 审阅授权"
+		}
+		if reason, unsafe := snap.Unsafe[rel]; unsafe {
+			return "untrusted_command", "受信输入在快照中不安全（" + reason + "）: " + rel + "；请核对文件后重新运行 xmochi init 审阅授权"
+		}
+		f := snap.Files[rel]
+		if f == nil {
+			return "untrusted_command", "受信输入文件在实际快照中缺失: " + rel + "；请核对文件后重新运行 xmochi init 审阅授权"
+		}
+		if f.Mode != wantMode || f.Digest != wantDigest {
+			return "untrusted_command", "受信输入文件在快照中的内容或执行模式与授权记录不一致: " + rel + "；请核对文件后重新运行 xmochi init 审阅授权"
+		}
+	}
+	return "", ""
+}
+
+// verifyArgv0Snapshot checks workspace-relative entry scripts against the
+// actual snapshot (mode and, when bound, trusted content digest).
+func verifyArgv0Snapshot(snap *core.Snapshot, rc *resolvedCheck) (string, string) {
+	if rc == nil || len(rc.Argv) == 0 {
+		return "", ""
+	}
+	clean, relative := workspaceRelativeEntry(rc.Argv[0])
+	if !relative {
+		return "", ""
+	}
+	if !safeRelPath(clean) {
+		return "untrusted_command", "相对入口脚本路径不安全: " + rc.Argv[0] + "；请修正受信 argv"
+	}
+	if snap == nil {
+		return "untrusted_command", "授权快照缺失，无法校验相对入口脚本 " + clean + "；请重新运行 xmochi init 审阅授权"
+	}
+	if reason, unsafe := snap.Unsafe[clean]; unsafe {
+		return "untrusted_command", "相对入口脚本在快照中不安全（" + reason + "）: " + clean + "；请重新运行 xmochi init 审阅授权"
+	}
+	f := snap.Files[clean]
+	if f == nil {
+		return "untrusted_command", "相对入口脚本在实际快照中缺失: " + clean + "；请核对文件后重新运行 xmochi init 审阅授权"
+	}
+	if f.Mode != "100755" {
+		return "untrusted_command", "相对入口脚本在快照中不可执行（mode=" + f.Mode + "）: " + clean + "；请修正权限后重新运行 xmochi init 审阅授权"
+	}
+	if rc.ToolIdentity != nil {
+		if rc.ToolIdentity.Mode&0o111 == 0 || rc.ToolIdentity.Digest != f.Digest {
+			return "untrusted_command", "相对入口脚本内容或执行模式与受信记录不一致: " + clean + "；请重新运行 xmochi init 审阅授权"
+		}
+	}
+	return "", ""
+}
+
+// verifySnapshotToolAndBinding validates inputs/relative entry against snap
+// and host/PATH tools against their current resolved identity.
+func (a *App) verifySnapshotToolAndBinding(snap *core.Snapshot, root string, ce *checkEntry, rc *resolvedCheck, requireTool bool) (string, string) {
+	if code, msg := verifyInputBindingSnapshot(snap, rc.InputBinding); code != "" {
+		return code, msg
+	}
+	if code, msg := verifyArgv0Snapshot(snap, rc); code != "" {
+		return code, msg
+	}
+	if len(rc.Argv) == 0 {
+		return "", ""
+	}
+	if _, relative := workspaceRelativeEntry(rc.Argv[0]); relative {
+		return "", ""
+	}
+	cur, txe := a.b.ResolveToolIdentity(root, rc.Argv[0])
+	if txe != nil {
+		if !requireTool && txe.Code == "missing_tool" {
+			return "", ""
+		}
+		return txe.Code, toolFailureNext(rc.Argv, txe.Code)
+	}
+	if rc.ToolIdentity != nil && !toolIdentityEqual(rc.ToolIdentity, cur) {
+		return "untrusted_command", "工具身份与受信记录不一致（路径、可执行权限、大小、时间或内容变化）：请重新运行 xmochi init 审阅授权后再检查（不会自动替换工具）"
+	}
+	if ce != nil && ce.currentTool != nil && !toolIdentityEqual(ce.currentTool, cur) {
+		return "untrusted_command", "工具在运行期间发生身份变化：已停止后续启动；请重新运行 xmochi init 审阅授权后再检查"
+	}
+	return "", ""
+}
+
+// resolveLaunchExecutable fixes the exact executable object for the actual
+// materialized snapshot and host tool path, returning the path and identity
+// that the process boundary starts/verifies.
+func (a *App) resolveLaunchExecutable(snap *core.Snapshot, workdir, root string, ce *checkEntry, rc *resolvedCheck, requireTool bool) (string, *core.ToolIdentity, string, string) {
+	if code, msg := verifyInputBindingSnapshot(snap, rc.InputBinding); code != "" {
+		return "", nil, code, msg
+	}
+	if code, msg := verifyArgv0Snapshot(snap, rc); code != "" {
+		return "", nil, code, msg
+	}
+	if len(rc.Argv) == 0 {
+		return "", nil, "untrusted_command", "受信检查缺少可执行入口；请重新运行 xmochi init 审阅授权"
+	}
+	if clean, relative := workspaceRelativeEntry(rc.Argv[0]); relative {
+		ti, txe := a.b.ResolveToolIdentity(workdir, clean)
+		if txe != nil {
+			if !requireTool && txe.Code == "missing_tool" {
+				return "", nil, "", ""
+			}
+			return "", nil, txe.Code, toolFailureNext(rc.Argv, txe.Code)
+		}
+		f := snap.Files[clean]
+		if f == nil || ti.Digest != f.Digest || ti.Mode&0o111 == 0 {
+			return "", nil, "untrusted_command", "实际物化快照中的入口脚本与授权快照不一致: " + clean + "；请重新运行 xmochi init 审阅授权"
+		}
+		execPath := ti.RealPath
+		if execPath == "" {
+			execPath = ti.Path
+		}
+		return execPath, ti, "", ""
+	}
+	cur, txe := a.b.ResolveToolIdentity(root, rc.Argv[0])
+	if txe != nil {
+		if !requireTool && txe.Code == "missing_tool" {
+			return "", nil, "", ""
+		}
+		return "", nil, txe.Code, toolFailureNext(rc.Argv, txe.Code)
+	}
+	if rc.ToolIdentity != nil && !toolIdentityEqual(rc.ToolIdentity, cur) {
+		return "", nil, "untrusted_command", "工具身份与受信记录不一致（路径、可执行权限、大小、时间或内容变化）：请重新运行 xmochi init 审阅授权后再检查（不会自动替换工具）"
+	}
+	if ce != nil && ce.currentTool != nil && !toolIdentityEqual(ce.currentTool, cur) {
+		return "", nil, "untrusted_command", "工具在运行期间发生身份变化：已停止后续启动；请重新运行 xmochi init 审阅授权后再检查"
+	}
+	execPath := cur.RealPath
+	if execPath == "" {
+		execPath = cur.Path
+	}
+	return execPath, cur, "", ""
 }

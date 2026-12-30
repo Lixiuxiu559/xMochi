@@ -14,6 +14,11 @@ Notable changes to xMochi. Dates are formal GitHub Release publication dates (UT
 - `check` now blocks missing, invalid, disabled, or drifted producer registration before tool execution and gives actionable next steps for trust, registry, entry, tool and Go format errors; incremental runs with no executable changes print a no-increment notice and suggest `check --full` (JSON includes optional `notice`). `check --full` is the explicit first full check.
 - Preserved v0.3.0 non-interactive compatibility: `--preview`/`--apply` plan digests and outputs, `--json` help responses (`usage_error` where previously emitted), pipes/non-TTY no-prompt behavior, and existing `json-v1` semantics; human subcommand help exits 0.
 
+- Fixed external `--json check` output to include the no-increment `notice` field and made no-increment behavior explicit in subprocess JSON/text expectations; a recognized Go module with no `.go` files no longer generates/authorizes an inapplicable `root-gofmt` and offers an editable skeleton, while Go projects with `.go` files keep the default two-command path and accept explicit `s`/`skeleton` choice.
+- Bound authorization to the actual materialized snapshot (staged index bytes, relative entry scripts, probe static/Git-aware comparison), added explicit `scope`/`projectMetric` binding for new `json-v1` trust entries with legacy compatibility, fixed launch executable identity across the start critical section, and rejected frozen/latest producer mismatches.
+- Unified final authorization and receipt sealing under the shared state-root read lock (late revocation/disable/generation/run-revoke fail closed before sealing, discarded staging on `state_busy`, next reuse rechecked), and preserved state-root lock coordination for legacy `--apply`.
+- Added history-aware missing-registration rebuild (non-reusable generation + retained revoked runs), read-only pending-journal preview/refusal with explicit `xmochi init --recover`/interactive recovery, expected-new-bytes/mode recovery conflict detection, pre-write journal size cap, and updated bilingual documentation.
+
 ### Documentation
 
 - Rewrote `README.md` and `README.en.md` for current formal Releases, with two first-use paths, isolated example scripts, `init`/`check` status semantics, authorization recovery, and discoverable Sonar/worktree sections.

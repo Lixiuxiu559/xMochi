@@ -15,6 +15,9 @@ func (o CheckOutput) MarshalJSON() ([]byte, error) {
 		"exit":    o.Exit,
 		"reasons": nonNilStrings(o.Reasons),
 	}
+	if o.Notice != "" {
+		m["notice"] = o.Notice
+	}
 	if o.Scope != nil {
 		m["scope"] = o.Scope
 		if o.Snapshot != nil {
