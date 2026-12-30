@@ -539,7 +539,7 @@ func ParseConfig(raw []byte) (*core.Config, *XError) {
 			}
 			chk.Report = &rs
 		}
-		if chk.Report != nil && *chk.Report != "json-v1" {
+		if chk.Report != nil && *chk.Report != "json-v1" && *chk.Report != core.GoFormatReport {
 			return nil, xerr("unsupported_adapter", "unsupported report adapter: "+*chk.Report)
 		}
 		if chk.Tests, xe = getBool(co, "tests", p, true, false); xe != nil {
@@ -580,6 +580,17 @@ func ParseConfig(raw []byte) (*core.Config, *XError) {
 				return nil, fromSJ(e)
 			}
 			chk.RemoteRequired = b
+		}
+		if chk.Report != nil && *chk.Report == core.GoFormatReport {
+			if chk.Tests {
+				return nil, xerr("invalid_value", "gofmt check must set tests false")
+			}
+			if chk.ProjectMetric || len(chk.Metrics) != 0 || len(chk.Attachments) != 0 {
+				return nil, xerr("invalid_value", "gofmt check must not declare metrics, attachments or projectMetric")
+			}
+			if chk.Argv != nil && !core.IsGofmtArgv(chk.Argv) {
+				return nil, xerr("invalid_value", "gofmt check argv must be [gofmt, -l]")
+			}
 		}
 		if chk.ProjectMetric {
 			if chk.Source != nil || len(chk.Inputs) != 0 || len(chk.Requires) != 0 || chk.Tests ||
@@ -690,7 +701,7 @@ func ParseTrust(raw []byte) (*core.TrustFile, *XError) {
 			if e != nil {
 				return nil, fromSJ(e)
 			}
-			allowed := []string{"argv", "tool", "adapter", "ruleDigest", "profile", "identityVersion", "executionFiles", "environment", "dependencies", "severity", "required", "tests", "timeoutSeconds", "findingExits", "attachments", "metrics"}
+			allowed := []string{"argv", "tool", "adapter", "ruleDigest", "profile", "identityVersion", "executionFiles", "scope", "environment", "dependencies", "severity", "required", "tests", "timeoutSeconds", "findingExits", "attachments", "metrics"}
 			if xe := requireKeys(co, cp, allowed, []string{"argv", "tool", "adapter"}); xe != nil {
 				return nil, xe
 			}
@@ -734,6 +745,16 @@ func ParseTrust(raw []byte) (*core.TrustFile, *XError) {
 			}
 			if tc.IdentityVersion, _, xe = getStr(co, "identityVersion", cp, false, ""); xe != nil {
 				return nil, xe
+			}
+			if _, ok := co["scope"]; ok {
+				if tc.Scope, xe = getStrArray(co, "scope", cp, false); xe != nil {
+					return nil, xe
+				}
+				for _, s := range tc.Scope {
+					if !SafeRelPath(s) {
+						return nil, xerr("invalid_value", "trust scope path invalid: "+s)
+					}
+				}
 			}
 			if ev, ok := co["executionFiles"]; ok {
 				eo, e := sj.AsObject(ev, cp+".executionFiles")
@@ -883,6 +904,7 @@ func ParseRegistration(raw []byte) (*core.Registration, *XError) {
 	if schema != 1 {
 		return nil, xerr("unsupported_schema", "unsupported registration schema")
 	}
+	r.Schema = schema
 	var err *sj.Error
 	if r.Project, err = sj.AsString(o["project"], "$.project"); err != nil {
 		return nil, fromSJ(err)

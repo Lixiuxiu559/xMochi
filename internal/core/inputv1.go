@@ -544,6 +544,10 @@ func ValidateInput(in LogicalInput) error {
 	}
 	switch in.Report {
 	case "json-v1":
+	case GoFormatReport:
+		if in.Adapter != GoFormatAdapter {
+			return fmt.Errorf("gofmt report requires adapter %q", GoFormatAdapter)
+		}
 	default:
 		return fmt.Errorf("unsupported requirements report adapter %q", in.Report)
 	}

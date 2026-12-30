@@ -22,7 +22,9 @@ Go and manual directory creation are not required. If your terminal cannot find 
 
 ## Usage
 
-From a configured project root authorized on this machine, run `xmochi check`. For first-time onboarding, see [Maintainer one-time setup](docs/usage.en.md#maintainer-one-time-setup); for a no-checkout demo, see [Example scripts](docs/usage.en.md#example-script-acquisition-on-main-not-in-the-v030-tag).
+In the project root, run `xmochi init` in an interactive terminal: review the scan and authorization plan, confirm, and get the project config plus protected trust/registry written in one session; then run `xmochi check --full`. Go projects get a built-in Go format check (`gofmt -l`, Go files only; it does not replace tests or coverage).
+
+From a configured project root authorized on this machine, you can still run `xmochi check` directly. For first-time onboarding and authorization boundaries, see [Maintainer one-time setup](docs/usage.en.md#maintainer-one-time-setup); for a no-checkout demo, see [Example scripts](docs/usage.en.md#example-script-acquisition-on-main-not-in-the-v030-tag).
 
 Optional SonarQube integration and same-repository multiple worktrees are supported; see the [Usage guide](docs/usage.en.md).
 

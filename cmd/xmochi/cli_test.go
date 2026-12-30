@@ -429,3 +429,72 @@ func TestCLIUpdateIgnoresBlockedAutoCheckCache(t *testing.T) {
 		}
 	}
 }
+
+func TestCLIHelpAndNonInteractiveInitContract(t *testing.T) {
+	bin := buildTestBinary(t, "v1.1.0")
+	home := evalTempDir(t)
+	env := testEnv(home, "", "")
+	for _, tc := range []struct {
+		args []string
+		want []string
+	}{
+		{[]string{"help"}, []string{"Examples:", "xmochi init", "xmochi check --full", "xmochi update", "xmochi help"}},
+		{[]string{"help", "init"}, []string{"xmochi", "init", "gofmt", "--apply", "default No"}},
+		{[]string{"init", "--help"}, []string{"init", "gofmt", "--preview"}},
+		{[]string{"check", "--help"}, []string{"check", "gofmt -l", "Exit codes"}},
+		{[]string{"update", "--help"}, []string{"update", "checksums", "incomparable_version"}},
+	} {
+		stdout, stderr, code := runTestBinary(t, bin, tc.args, home, env)
+		if code != 0 || stderr != "" {
+			t.Fatalf("%v: code=%d stdout=%q stderr=%q", tc.args, code, stdout, stderr)
+		}
+		for _, w := range tc.want {
+			if !strings.Contains(stdout, w) {
+				t.Fatalf("%v output missing %q:\n%s", tc.args, w, stdout)
+			}
+		}
+	}
+	for _, args := range [][]string{{"init", "--bogus"}, {"check", "--bogus"}, {"update", "extra"}} {
+		if _, _, code := runTestBinary(t, bin, args, home, env); code != 2 {
+			t.Fatalf("%v should remain usage_error exit 2, got %d", args, code)
+		}
+	}
+
+	proj := filepath.Join(home, "proj")
+	if err := os.MkdirAll(proj, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(proj, "go.mod"), []byte("module example.com/cli\n\ngo 1.24\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(proj, "main.go"), []byte("package main\n\nfunc main() {}\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	stdout, stderr, code := runTestBinary(t, bin, []string{"--json", "init", "--project", "demo"}, proj, env)
+	if code != 0 || stderr != "" {
+		t.Fatalf("non-interactive preview code=%d stdout=%q stderr=%q", code, stdout, stderr)
+	}
+	var doc map[string]any
+	if err := json.Unmarshal([]byte(stdout), &doc); err != nil {
+		t.Fatalf("preview json invalid: %v %q", err, stdout)
+	}
+	for _, k := range []string{"schema", "command", "run", "project", "status", "exit", "reasons", "planDigest", "changes", "gaps", "applied"} {
+		if _, ok := doc[k]; !ok {
+			t.Fatalf("preview json missing old field %q: %v", k, doc)
+		}
+	}
+	if len(doc) != 11 {
+		t.Fatalf("preview json fields changed: %v", doc)
+	}
+	if _, err := os.Stat(filepath.Join(proj, ".xmochi")); !os.IsNotExist(err) {
+		t.Fatal("non-interactive preview must not write config")
+	}
+	// Bare init on piped/non-TTY input must not prompt or block and keeps old behavior.
+	stdout, stderr, code = runTestBinary(t, bin, []string{"init"}, proj, env)
+	if code != 2 || !strings.Contains(stdout, "project_required") || strings.Contains(stdout, "[y/N]") {
+		t.Fatalf("bare non-TTY init wrong: code=%d stdout=%q stderr=%q", code, stdout, stderr)
+	}
+	if _, err := os.Stat(filepath.Join(proj, ".xmochi")); !os.IsNotExist(err) {
+		t.Fatal("bare non-TTY reject must not write config")
+	}
+}

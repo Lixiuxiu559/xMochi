@@ -36,6 +36,12 @@ type Backend interface {
 	SavePlan(p *core.Plan) error
 	FindPlan(run string) (*core.Plan, string, error)
 	WriteProjectFile(root, rel string, data []byte, perm os.FileMode) ([]string, error)
+	RemoveWorkspaceFile(root, rel string) error
+	WriteStateFile(rel string, data []byte, perm os.FileMode) ([]string, error)
+	RemoveStateFile(rel string) error
+	ParseTrustRaw(raw []byte) (*core.TrustFile, *core.Error)
+	ParseRegistrationRaw(raw []byte) (*core.Registration, *core.Error)
+	ToolAvailable(root, argv0 string) bool
 	RemoveEmptyDirs(dirs []string)
 	DiscoverModules(root string) (*core.Discovery, error)
 	CaptureInitialScope(root string, cfg *core.Config, mode string, baseArg *string) *core.CaptureResult

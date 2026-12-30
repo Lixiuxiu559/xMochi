@@ -549,6 +549,133 @@ func (e *Env) AcquireLock(name string) (func(), error) {
 	}, nil
 }
 
+// WriteStateFile writes a protected state file relative to the state root with
+// owner-only permissions. Parent directories are created with 0700 and the
+// path is checked for symlinks/reparse points before and during the atomic
+// write. The returned createdDirs can be removed on rollback when empty.
+func (e *Env) WriteStateFile(rel string, data []byte, perm os.FileMode) ([]string, error) {
+	if e.StateDir == "" {
+		return nil, xerr("state_error", "state dir unset")
+	}
+	if !SafeRelPath(rel) || rel == "." {
+		return nil, xerr("invalid_path", "invalid state file path")
+	}
+	if err := e.EnsureStateDir(); err != nil {
+		return nil, err
+	}
+	full := filepath.Join(e.StateDir, filepath.FromSlash(rel))
+	if err := e.CheckProtected(full, false); err != nil {
+		return nil, err
+	}
+	parent := filepath.Dir(full)
+	// Record missing parent directories deepest-first so callers can remove
+	// created directories cleanly after a rollback (os.Remove on a non-empty
+	// parent fails, so child-first order matters).
+	var createdParents []string
+	for cur := parent; ; {
+		fi, serr := os.Lstat(cur)
+		if serr == nil {
+			if isLinkOrReparse(fi) || !fi.IsDir() {
+				return nil, xerr("invalid_file", "state parent is not a safe directory")
+			}
+			break
+		}
+		if !os.IsNotExist(serr) {
+			return nil, serr
+		}
+		createdParents = append(createdParents, cur)
+		next := filepath.Dir(cur)
+		if next == cur {
+			break
+		}
+		cur = next
+	}
+	if err := ensureDirNoSymlink(parent, 0o700, false); err != nil {
+		cleanupEmptyDirs(createdParents)
+		return nil, err
+	}
+	if err := e.CheckProtected(full, false); err != nil {
+		cleanupEmptyDirs(createdParents)
+		return nil, err
+	}
+	created, err := WriteFileAtomic(e.StateDir, rel, data, perm)
+	if err != nil {
+		cleanupEmptyDirs(created)
+		cleanupEmptyDirs(createdParents)
+		return nil, err
+	}
+	return append(createdParents, created...), nil
+}
+
+// RemoveStateFile removes one protected regular state file without following
+// symlinks. Missing files are treated as already removed.
+func (e *Env) RemoveStateFile(rel string) error {
+	if e.StateDir == "" {
+		return xerr("state_error", "state dir unset")
+	}
+	if !SafeRelPath(rel) || rel == "." {
+		return xerr("invalid_path", "invalid state file path")
+	}
+	if ok, serr := e.stateDirExistsAndSafe(); serr != nil {
+		return serr
+	} else if !ok {
+		return nil
+	}
+	full := filepath.Join(e.StateDir, filepath.FromSlash(rel))
+	if err := e.CheckProtected(full, false); err != nil {
+		if os.IsNotExist(unwrapPathErr(err)) {
+			return nil
+		}
+		return err
+	}
+	fi, err := os.Lstat(full)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return nil
+		}
+		return err
+	}
+	if isLinkOrReparse(fi) || !fi.Mode().IsRegular() {
+		return xerr("invalid_file", "state target is not a regular file")
+	}
+	if err := os.Remove(full); err != nil && !os.IsNotExist(err) {
+		return err
+	}
+	return nil
+}
+
+// RemoveWorkspaceFile safely removes a regular file under the workspace root
+// without following symlinks. Used only to roll back a newly created file in
+// an all-or-nothing init transaction.
+func (e *Env) RemoveWorkspaceFile(root, rel string) error {
+	if !SafeRelPath(rel) || rel == "." {
+		return xerr("invalid_path", "invalid workspace file path")
+	}
+	full := filepath.Join(root, filepath.FromSlash(rel))
+	if err := checkNoSymlinkPath(full); err != nil {
+		return err
+	}
+	fi, err := os.Lstat(full)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return nil
+		}
+		return err
+	}
+	if isLinkOrReparse(fi) || !fi.Mode().IsRegular() {
+		return xerr("invalid_file", "workspace target is not a regular file")
+	}
+	if err := os.Remove(full); err != nil && !os.IsNotExist(err) {
+		return err
+	}
+	return nil
+}
+
+func (e *Env) ToolAvailable(root, argv0 string) bool {
+	exe, reason := resolveExecutable(root, argv0)
+	return exe != "" && reason == ""
+}
+
 func (e *Env) ReadConfig(root string) (*core.Config, []byte, bool, error) {
 	data, err := readFileInBase(root, ".xmochi/project.json")
 	if err != nil {

@@ -60,6 +60,16 @@ func (e *Env) ParseReportRaw(raw []byte) (*core.Report, *core.Error) {
 	return r, xe
 }
 
+func (e *Env) ParseTrustRaw(raw []byte) (*core.TrustFile, *core.Error) {
+	t, xe := ParseTrust(raw)
+	return t, xe
+}
+
+func (e *Env) ParseRegistrationRaw(raw []byte) (*core.Registration, *core.Error) {
+	r, xe := ParseRegistration(raw)
+	return r, xe
+}
+
 func (e *Env) ReadWorkFile(dir, name string) ([]byte, bool) {
 	if !SafeSegment(name) {
 		return nil, false

@@ -4,6 +4,12 @@ Notable changes to xMochi. Dates are formal GitHub Release publication dates (UT
 
 ## Unreleased
 
+### CLI
+
+- Added interactive `xmochi init` in a plain TTY: it displays exact commands, scopes, tools/adapters and absolute output paths, requires explicit confirmation (default No), and writes project config plus protected trust/registry atomically with rollback; non-TTY/`--json`/`--preview`/`--apply` behavior is unchanged.
+- Added the built-in Go format check (`report: "gofmt-v1"`, adapter `gofmt@1`): explicit Go files are passed to `gofmt -l` in bounded chunks, findings are reported with file paths and `gofmt -w -- <path>` hints, and coverage includes only actually checked `.go` files (never tests or coverage claims). Existing json-v1 checks and scopes are preserved.
+- `check` now blocks missing, invalid or disabled producer registration before tool execution and gives actionable next steps for trust, registry, entry, tool and Go format errors; added subcommand help and root usage examples.
+
 ### Documentation
 
 - Rewrote `README.md` and `README.en.md` for current formal Releases, with two first-use paths, isolated example scripts, `init`/`check` status semantics, authorization recovery, and discoverable Sonar/worktree sections.

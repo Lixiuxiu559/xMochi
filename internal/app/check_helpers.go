@@ -36,6 +36,7 @@ type resolvedCheck struct {
 	IdentityVersion string
 	EnvDigest       string
 	DepDigest       string
+	Scope           []string
 	AuthCode        string // "", missing_entry, untrusted_command, missing_input...
 	HasTrusted      bool
 	MissingEntry    bool
@@ -271,6 +272,25 @@ func resolveCheckPolicy(root string, cfg *core.Config, tp *core.TrustProject, ch
 		}
 		return rc
 	}
+	if !rc.MissingEntry && (rc.Req.Report == core.GoFormatReport || tc.Adapter == core.GoFormatAdapter) {
+		if rc.Req.Report != core.GoFormatReport || tc.Adapter != core.GoFormatAdapter {
+			rc.AuthCode = "untrusted_command"
+			return rc
+		}
+		if !core.IsGofmtArgv(rc.Argv) {
+			rc.AuthCode = "untrusted_command"
+			return rc
+		}
+		if rc.Req.TestsRequired {
+			rc.AuthCode = "untrusted_command"
+			return rc
+		}
+		if len(tc.Scope) == 0 || !equalSortedStringSets(tc.Scope, chk.Scope) {
+			rc.AuthCode = "untrusted_command"
+			return rc
+		}
+		rc.Scope = append([]string{}, tc.Scope...)
+	}
 	rc.IdentityVersion = tc.IdentityVersion
 	if rc.IdentityVersion == "" {
 		rc.IdentityVersion = tp.IdentityVersion
@@ -330,9 +350,18 @@ func resolveCheckPolicy(root string, cfg *core.Config, tp *core.TrustProject, ch
 	return rc
 }
 
+func equalSortedStringSets(a, b []string) bool {
+	ac := append([]string{}, a...)
+	bc := append([]string{}, b...)
+	sort.Strings(ac)
+	sort.Strings(bc)
+	return core.EqualStrings(ac, bc)
+}
+
 func policyEquivalent(a, b resolvedCheck) bool {
 	return a.AuthCode == b.AuthCode && a.HasTrusted == b.HasTrusted && a.MissingEntry == b.MissingEntry &&
 		core.EqualStrings(a.Argv, b.Argv) && a.Tool == b.Tool && a.Adapter == b.Adapter &&
+		core.EqualStrings(a.Scope, b.Scope) &&
 		a.Profile == b.Profile && a.RuleDigest == b.RuleDigest && a.IdentityVersion == b.IdentityVersion &&
 		a.EnvDigest == b.EnvDigest && a.DepDigest == b.DepDigest && reflect.DeepEqual(a.Req, b.Req)
 }
@@ -366,16 +395,23 @@ func expectedObjects(chk core.Check, snap *core.Snapshot) ([]string, string) {
 	if chk.ProjectMetric {
 		return []string{}, ""
 	}
+	goFormat := chk.Report != nil && *chk.Report == core.GoFormatReport
+	matches := func(p string) bool {
+		if goFormat && !strings.HasSuffix(p, ".go") {
+			return false
+		}
+		return true
+	}
 	set := map[string]bool{}
 	var unsafeReason string
 	for _, s := range chk.Scope {
 		for p := range snap.Files {
-			if matchScope(s, p) {
+			if matchScope(s, p) && matches(p) {
 				set[p] = true
 			}
 		}
 		for p, reason := range snap.Unsafe {
-			if matchScope(s, p) {
+			if matchScope(s, p) && matches(p) {
 				unsafeReason = reason
 			}
 		}

@@ -75,6 +75,7 @@ type TrustCheck struct {
 	Profile         string            `json:"profile,omitempty"`
 	IdentityVersion string            `json:"identityVersion,omitempty"`
 	ExecutionFiles  map[string]string `json:"executionFiles,omitempty"`
+	Scope           []string          `json:"scope,omitempty"`
 	Environment     map[string]string `json:"environment,omitempty"`
 	Dependencies    map[string]string `json:"dependencies,omitempty"`
 	Severity        string            `json:"severity,omitempty"`

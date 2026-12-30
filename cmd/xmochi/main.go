@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"os"
 	"os/signal"
+	"strconv"
 	"strings"
 	"syscall"
 	"time"
@@ -63,11 +64,20 @@ func run(args []string) int {
 	cmd := args[0]
 	rest := args[1:]
 	a := app.New(env)
+	if len(rest) == 1 && (rest[0] == "--help" || rest[0] == "-h") {
+		if txt, ok := commandHelp(cmd); ok {
+			fmt.Print(txt)
+			return 0
+		}
+	}
 	switch cmd {
 	case "init":
 		req, errMsg := parseInit(rest)
 		if errMsg != "" {
 			return usageError(jsonMode, "init", runID, errMsg)
+		}
+		if !jsonMode && !req.PreviewSet && req.ApplyDigest == "" && isTerminalFile(os.Stdin) && isTerminalFile(os.Stdout) {
+			return a.RunInitInteractive(req, os.Stdin, os.Stdout)
 		}
 		out := a.RunInit(req)
 		if jsonMode {
@@ -117,6 +127,12 @@ func run(args []string) int {
 		}
 		return 0
 	case "help", "--help", "-h":
+		if len(rest) > 0 {
+			if txt, ok := commandHelp(rest[0]); ok {
+				fmt.Print(txt)
+				return 0
+			}
+		}
 		fmt.Print(usageText())
 		return 0
 	default:
@@ -147,6 +163,7 @@ func parseInit(args []string) (app.InitRequest, string) {
 		switch {
 		case arg == "--preview":
 			preview = true
+			req.PreviewSet = true
 		case arg == "--apply":
 			if i+1 >= len(args) || strings.HasPrefix(args[i+1], "--") {
 				return req, "--apply requires a digest argument"
@@ -316,12 +333,108 @@ Usage:
   xmochi [--json] repo authorize|revoke|status
   xmochi [--json] update
   xmochi [--json] version
+
+Examples:
+  xmochi init                         # interactive onboarding in a terminal (confirm to write config/trust/registry)
+  xmochi init --project demo          # preview in non-interactive/--json/--preview modes
+  xmochi --json init --apply DIGEST --project demo
+  xmochi check --full                 # run trusted checks (Go format checks use gofmt -l)
+  xmochi update                       # upgrade the installed release binary
+
+Run 'xmochi help <command>' or 'xmochi <command> --help' for details.
 `
+}
+
+func commandHelp(cmd string) (string, bool) {
+	switch cmd {
+	case "init":
+		return "xmochi " + core.Version + ` init
+
+Usage:
+  xmochi [--json] init [--preview] [--apply DIGEST] [--project ID]
+
+In a terminal (stdin/stdout TTY), plain ` + "`xmochi init`" + ` scans the project, shows the
+configuration and authorization plan (exact argv, scope, tool, adapter, absolute
+paths), asks for explicit confirmation (default No), and then writes
+.xmochi/project.json plus protected trust.json and registry files. EOF,
+Ctrl-C or any answer other than y/yes writes nothing and runs no tool.
+Go projects get an executable Go format check using gofmt -l (only .go files;
+not tests or coverage). Existing checks and authorization entries are preserved.
+
+Non-interactive, --json and --preview keep the existing read-only preview.
+--apply DIGEST writes only .xmochi/project.json; it never writes trust/registry
+and never runs checks. Missing gofmt is reported with a next step; nothing is
+installed automatically.
+
+Examples:
+  xmochi init
+  xmochi init --project demo
+  xmochi --json init --preview --project demo
+  xmochi --json init --apply <planDigest> --project demo
+`, true
+	case "check":
+		return "xmochi " + core.Version + ` check
+
+Usage:
+  xmochi [--json] check [--full | --staged | --base REV | --recheck RUN] [--reuse PATH]...
+  xmochi [--json] check ... --remote-scan [--scanner ABS] [--remote-timeout DURATION]
+
+Runs trusted checks in an isolated snapshot. Existing json-v1 checks keep their
+strict report contract. Built-in Go format checks use the gofmt -l adapter:
+explicit .go files in scope are passed to gofmt; unformatted files produce file
+findings with fix hints and exit 1 (not tests or coverage). Missing entry,
+trust, registration, tool, empty scope or tool errors return actionable next
+steps and exit 2; they never pass or silently run. A configured producer
+registration is checked before any tool launch.
+
+Exit codes: 0 pass, 1 violation, 2 incomplete.
+
+Examples:
+  xmochi check --full
+  xmochi --json check --full
+  xmochi check --recheck <RUN>
+`, true
+	case "update":
+		return "xmochi " + core.Version + ` update
+
+Usage:
+  xmochi [--json] update
+
+Checks the latest formal Release, verifies checksums, and atomically replaces
+the running executable when a newer semantic version is available. It does not
+change project configuration or trust/registry files. Failures keep the old
+binary and exit 2; dev/non-semantic builds fail with incomparable_version
+without network access.
+
+Examples:
+  xmochi update
+  xmochi --json update
+`, true
+	case "baseline":
+		return "xmochi baseline propose --history REV --check ID\nSee docs/usage.md for baseline candidate review.\n", true
+	case "sonar":
+		return "xmochi sonar list|status|trust ID ORIGIN|revoke ID|bind ID KEY|unbind\n  xmochi sonar authorize ABS | unauthorize | map CHECK SONAR_METRIC_KEY UNIT | unmap CHECK\nSee docs/usage.md for Sonar authorization boundaries.\n", true
+	case "repo":
+		return "xmochi repo authorize|revoke|status\nSee docs/usage.md for same-repository worktree authorization.\n", true
+	case "version":
+		return "xmochi [--json] version\n", true
+	default:
+		return "", false
+	}
 }
 
 func jsonVal(v any) string {
 	b, _ := json.Marshal(v)
 	return string(b)
+}
+
+func printablePath(p string) string {
+	for _, r := range p {
+		if r < 0x20 || r == 0x7f {
+			return strconv.Quote(p)
+		}
+	}
+	return p
 }
 
 func renderInit(o core.InitOutput) string {
@@ -389,7 +502,7 @@ func renderCheck(o core.CheckOutput) string {
 			fmt.Fprintf(&b, "  receipt=%s producer=%s generation=%s\n", *it.Receipt, jsonVal(it.Producer), jsonVal(it.Generation))
 		}
 		for _, is := range it.Issues {
-			loc := is.Path
+			loc := printablePath(is.Path)
 			if is.Line != nil {
 				loc += fmt.Sprintf(":%d", *is.Line)
 				if is.Column != nil {

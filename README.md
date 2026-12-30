@@ -22,7 +22,9 @@ powershell -c "irm https://raw.githubusercontent.com/Lixiuxiu559/xMochi/main/ins
 
 ## 使用
 
-在已配置并在本机授权的项目根运行 `xmochi check`。首次接入见[维护者一次设置](docs/usage.md#维护者一次设置)，免克隆演示见[示例脚本](docs/usage.md#示例脚本获取位于-main不在-v030-标签内)。
+在项目根运行 `xmochi init`（交互终端）：审阅扫描与授权计划，确认后一次写入项目配置与受保护信任/登记；随后运行 `xmochi check --full`。Go 项目首版内置 `gofmt -l` 格式检查（仅检查 Go 文件，不代替测试或覆盖率）。
+
+在已配置并在本机授权的项目根也可直接运行 `xmochi check`。首次接入与授权边界见[维护者一次设置](docs/usage.md#维护者一次设置)，免克隆演示见[示例脚本](docs/usage.md#示例脚本获取位于-main不在-v030-标签内)。
 
 支持可选的 SonarQube 集成与同仓多 Worktree，详见[使用指南](docs/usage.md)。
 

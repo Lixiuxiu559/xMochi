@@ -14,6 +14,7 @@ import (
 
 type InitRequest struct {
 	ApplyDigest string // empty means preview
+	PreviewSet  bool
 	ProjectSet  bool
 	ProjectID   string
 }
@@ -162,10 +163,20 @@ func (a *App) buildInitPlan(root string, existing *core.Config, existingRaw []by
 		if !ok || dm.Unknown || dm.Language == "" {
 			continue
 		}
-		chk := templateCheck(dm)
+		var chk *core.Check
+		var reason, next string
+		if dm.Language == "Go" {
+			chk = goFormatCheck(dm)
+			reason = "模块尚无 Go 格式检查，添加内置 gofmt -l 检查（仅检查 .go 文件；不代替测试/覆盖率）"
+			next = "运行 xmochi init（交互终端）确认授权，或补齐受信策略后运行 xmochi check --full"
+		} else {
+			chk = templateCheck(dm)
+			reason = "模块尚无标准检查条目，补齐接入模板"
+			next = "提供可执行入口与 json-v1 报告后运行 init 复查"
+		}
 		desired.Checks = append(desired.Checks, *chk)
 		moduleHasCheck[m.ID]++
-		changes = append(changes, core.InitChange{Module: m.ID, ID: chk.ID, Action: "add", Reason: "模块尚无标准检查条目，补齐接入模板", Required: true, Next: "提供可执行入口与 json-v1 报告后运行 init 复查"})
+		changes = append(changes, core.InitChange{Module: m.ID, ID: chk.ID, Action: "add", Reason: reason, Required: true, Next: next})
 	}
 	// Discovery warnings become gaps.
 	for _, w := range disc.Warnings {
@@ -238,6 +249,23 @@ func templateCheck(dm core.DiscoveredModule) *core.Check {
 		Rule: "tests", Version: "1", Source: &src, Required: true, Scope: scope,
 		Tests: true, FindingExits: []int{1}, Severity: "error", TimeoutSeconds: 120,
 		Metrics: []core.MetricReq{{Name: "lineCoverage", Required: false, Unit: "%"}},
+	}
+}
+
+// goFormatCheck builds the first built-in native entry: a read-only gofmt -l
+// check covering the Go files under the discovered module scope. It never
+// claims tests or coverage; existing user checks are preserved separately.
+func goFormatCheck(dm core.DiscoveredModule) *core.Check {
+	scope := append([]string(nil), dm.Scope...)
+	if len(scope) == 0 {
+		scope = []string{dm.Root}
+	}
+	report := core.GoFormatReport
+	return &core.Check{
+		ID: dm.ID + "-gofmt", Module: dm.ID, Analysis: "Go",
+		Rule: "gofmt", Version: "1", Required: true, Scope: scope,
+		Argv: []string{"gofmt", "-l"}, Report: &report,
+		Tests: false, FindingExits: []int{}, Severity: "error", TimeoutSeconds: 120,
 	}
 }
 

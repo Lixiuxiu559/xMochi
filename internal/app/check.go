@@ -677,6 +677,56 @@ func (a *App) RunCheck(req CheckRequest) core.CheckOutput {
 		return out
 	}
 	candidates := collectCandidates()
+	var preflightReg *core.Registration
+	var preflightRegRaw []byte
+	var preflightRegPresent bool
+	var preflightRegErr error
+	if frozenTP != nil && frozenTP.Producer != "" {
+		preflightReg, preflightRegRaw, preflightRegPresent, preflightRegErr = a.b.ReadTrustedRegistration(project, frozenTP.Producer)
+	}
+	registrationFailure := func(checkID, profile string) (string, string) {
+		if frozenTP == nil || frozenTP.Producer == "" {
+			return "", ""
+		}
+		regPath := filepath.Join(a.b.StatePath(), "registry", project, frozenTP.Producer+".json")
+		if preflightRegErr != nil {
+			code := errCode(preflightRegErr)
+			if code == "" || code == "error" || code == "not_found" {
+				code = "untrusted_receipt"
+			}
+			if preflightRegPresent {
+				return code, "生产者登记 " + regPath + " 无法读取或格式无效（" + code + "）；修正该登记或运行 xmochi init 重新授权；不要放宽权限"
+			}
+			return code, "生产者登记 " + regPath + " 无法读取（" + code + "）；核对受保护状态目录与权限后重试；不要放宽权限"
+		}
+		if preflightReg == nil {
+			return "untrusted_receipt", "缺少生产者登记 " + regPath + "；运行 xmochi init（交互终端）重新确认授权，或由维护者创建启用登记；不要放宽权限"
+		}
+		if preflightReg.Project != project || preflightReg.Producer != frozenTP.Producer {
+			return "untrusted_receipt", "生产者登记 " + regPath + " 的项目或生产者身份不匹配；核对 trust.json 与登记，或运行 xmochi init 重新授权"
+		}
+		if !preflightReg.Enabled {
+			return "stale_report", "生产者登记 " + regPath + " 已禁用；运行 xmochi init 重新授权或由维护者恢复启用登记；不要放宽权限"
+		}
+		if preflightReg.Profile == "" || preflightReg.MaxAgeSeconds <= 0 {
+			return "untrusted_receipt", "生产者登记 " + regPath + " 的 profile 或 maxAgeSeconds 无效；运行 xmochi init 重新授权或修正登记；不要放宽权限"
+		}
+		if profile != "" && preflightReg.Profile != profile {
+			return "stale_report", "生产者登记 " + regPath + " 的 profile 与受信策略不一致；运行 xmochi init 重新授权或由维护者核对 trust.json 与登记"
+		}
+		allowed := false
+		for _, c := range preflightReg.Checks {
+			if c == checkID {
+				allowed = true
+				break
+			}
+		}
+		if !allowed {
+			return "stale_report", "生产者登记 " + regPath + " 的 checks 未包含 " + checkID + "；运行 xmochi init 重新授权或由维护者更新登记"
+		}
+		_ = preflightRegRaw
+		return "", ""
+	}
 
 	type itemTrack struct {
 		violationReasons []string
@@ -778,107 +828,152 @@ func (a *App) RunCheck(req CheckRequest) core.CheckOutput {
 			item.Metrics = placeholderMetrics(ce.rc.Req, "not_run")
 			return
 		}
-		if authorized, reason := authorizeLaunch(ce, item); !authorized {
-			_ = a.b.CleanupDir(scratch)
-			clearItemInvalid(item, ce, reason)
-			track[i].reused = nil
-			track[i].violationReasons = nil
-			track[i].hadEvidence = false
-			return
-		}
-		started := a.b.ClockNow()
-		execRes := a.b.RunProcessExec(core.ExecSpec{
-			Dir: workdir, ScratchRoot: filepath.Join(scratch, "execroot"), Argv: ce.rc.Argv,
-			Timeout: time.Duration(ce.rc.Req.TimeoutSeconds) * time.Second, Grace: 5 * time.Second,
-			MaxStdout: 64 << 20, MaxStderr: 64 << 10, Cancel: req.Cancel,
-		})
-		finished := a.b.ClockNow()
-		if finished.Before(started) {
-			finished = started
-		}
-		primary := ""
-		switch {
-		case execRes.Canceled:
-			primary = "canceled"
-			stopSchedule = true
-		case execRes.TimedOut:
-			primary = "timeout"
-		case execRes.OutputLimit:
-			primary = "output_limit"
-		case execRes.CleanupUnconfirmed:
-			primary = "cleanup_unconfirmed"
-			stopSchedule = true
-		case execRes.ProcessLeak:
-			primary = "process_leak"
-			stopSchedule = true
-		case execRes.MissingTool:
-			primary = "missing_tool"
-		case execRes.StartError != "":
-			if strings.Contains(execRes.StartError, "escape") || strings.Contains(execRes.StartError, "symlink") || strings.Contains(execRes.StartError, "unsafe") {
-				primary = "untrusted_command"
-			} else {
-				primary = "execution_error"
-			}
-		case !execRes.HasExit:
-			primary = "execution_error"
-		}
 		var rep *core.Report
 		var reportRaw []byte
 		var attachments map[string][]byte
 		var attTemplates []core.ReceiptArtifact
 		var fin finalized
 		parseOK := false
-		if primary == "" {
-			var perr *core.Error
-			rep, perr = a.b.ParseReportRaw(execRes.Stdout)
-			if perr != nil {
-				primary = perr.Code
-			} else if re := validateReport(rep, ce.expected, ce.rc.Req, ce.chk, ce.rc.Tool); re != nil {
-				primary = re.Code
-			} else if re := validateChildExit(execRes.ExitCode, rep, ce.rc.Req); re != nil {
-				primary = re.Code
-			} else {
-				// Collect required attachments after validation.
-				attachments = map[string][]byte{}
-				attOK := true
-				seenNames := map[string]bool{}
-				for _, att := range ce.rc.Req.Attachments {
-					if seenNames[att.Name] {
-						if att.Kind != "" {
-							// duplicate artifact filename across kinds is unsupported
-							primary = "invalid_requirements"
+		primary := ""
+		customNext := ""
+		childExit := 0
+		skipScratchCleanup := false
+		var started, finished time.Time
+		if ce.rc.Req.Report == core.GoFormatReport {
+			res := a.runGofmtCheck(scratch, workdir, ce.rc.Argv, ce.expected, ce.chk, ce.rc.Tool,
+				time.Duration(ce.rc.Req.TimeoutSeconds)*time.Second, req.Cancel,
+				func() (bool, string) { return authorizeLaunch(ce, item) })
+			started, finished = res.started, res.finished
+			if res.stop {
+				stopSchedule = true
+			}
+			skipScratchCleanup = res.skipCleanup
+			primary = res.primary
+			customNext = res.next
+			if primary == "untrusted_command" {
+				customNext = untrustedCommandNext(a.b.StatePath(), project, root, ce.chk)
+			}
+			if primary == "" {
+				rep = res.report
+				reportRaw = res.reportRaw
+				childExit = res.childExit
+				if re := validateReport(rep, ce.expected, ce.rc.Req, ce.chk, ce.rc.Tool); re != nil {
+					primary = re.Code
+				} else if re := validateChildExit(childExit, rep, ce.rc.Req); re != nil {
+					primary = re.Code
+				} else {
+					attachments = map[string][]byte{}
+					attTemplates = []core.ReceiptArtifact{}
+					fin = finalizeEvidence(rep, ce.rc.Req, ce.chk, ce.rc.IdentityVersion, baselineObj, baselineErr, baselineLoaded)
+					parseOK = true
+				}
+			}
+		} else {
+			if authorized, reason := authorizeLaunch(ce, item); !authorized {
+				_ = a.b.CleanupDir(scratch)
+				clearItemInvalid(item, ce, reason)
+				if reason == "untrusted_command" {
+					item.Next = untrustedCommandNext(a.b.StatePath(), project, root, ce.chk)
+				}
+				track[i].reused = nil
+				track[i].violationReasons = nil
+				track[i].hadEvidence = false
+				return
+			}
+			started = a.b.ClockNow()
+			execRes := a.b.RunProcessExec(core.ExecSpec{
+				Dir: workdir, ScratchRoot: filepath.Join(scratch, "execroot"), Argv: ce.rc.Argv,
+				Timeout: time.Duration(ce.rc.Req.TimeoutSeconds) * time.Second, Grace: 5 * time.Second,
+				MaxStdout: 64 << 20, MaxStderr: 64 << 10, Cancel: req.Cancel,
+			})
+			finished = a.b.ClockNow()
+			if finished.Before(started) {
+				finished = started
+			}
+			switch {
+			case execRes.Canceled:
+				primary = "canceled"
+				stopSchedule = true
+			case execRes.TimedOut:
+				primary = "timeout"
+			case execRes.OutputLimit:
+				primary = "output_limit"
+			case execRes.CleanupUnconfirmed:
+				primary = "cleanup_unconfirmed"
+				stopSchedule = true
+			case execRes.ProcessLeak:
+				primary = "process_leak"
+				stopSchedule = true
+			case execRes.MissingTool:
+				primary = "missing_tool"
+				if len(ce.rc.Argv) > 0 {
+					customNext = "未找到工具 " + displayGofmtPath(ce.rc.Argv[0]) + "；请安装并确保其可在 PATH 中执行（不会自动安装），或修正受信 argv/入口后重试"
+				}
+			case execRes.StartError != "":
+				if strings.Contains(execRes.StartError, "escape") || strings.Contains(execRes.StartError, "symlink") || strings.Contains(execRes.StartError, "unsafe") {
+					primary = "untrusted_command"
+				} else {
+					primary = "execution_error"
+				}
+			case !execRes.HasExit:
+				primary = "execution_error"
+			}
+			if primary == "" {
+				var perr *core.Error
+				rep, perr = a.b.ParseReportRaw(execRes.Stdout)
+				if perr != nil {
+					primary = perr.Code
+				} else if re := validateReport(rep, ce.expected, ce.rc.Req, ce.chk, ce.rc.Tool); re != nil {
+					primary = re.Code
+				} else if re := validateChildExit(execRes.ExitCode, rep, ce.rc.Req); re != nil {
+					primary = re.Code
+				} else {
+					// Collect required attachments after validation.
+					attachments = map[string][]byte{}
+					attOK := true
+					seenNames := map[string]bool{}
+					for _, att := range ce.rc.Req.Attachments {
+						if seenNames[att.Name] {
+							if att.Kind != "" {
+								// duplicate artifact filename across kinds is unsupported
+								primary = "invalid_requirements"
+								attOK = false
+								break
+							}
+						}
+						seenNames[att.Name] = true
+						data, ok := a.b.ReadWorkFile(workdir, att.Name)
+						if !ok {
+							primary = "missing_attachment"
 							attOK = false
 							break
 						}
+						attachments[att.Name] = data
+						attTemplates = append(attTemplates, core.ReceiptArtifact{Name: att.Name, Kind: att.Kind})
 					}
-					seenNames[att.Name] = true
-					data, ok := a.b.ReadWorkFile(workdir, att.Name)
-					if !ok {
-						primary = "missing_attachment"
-						attOK = false
-						break
-					}
-					attachments[att.Name] = data
-					attTemplates = append(attTemplates, core.ReceiptArtifact{Name: att.Name, Kind: att.Kind})
-				}
-				if attOK {
-					reportRaw = append([]byte(nil), execRes.Stdout...)
-					fin = finalizeEvidence(rep, ce.rc.Req, ce.chk, ce.rc.IdentityVersion, baselineObj, baselineErr, baselineLoaded)
-					parseOK = true
-					for _, att := range ce.rc.Req.Attachments {
-						if isCoverageKind(att.Kind) {
-							data := attachments[att.Name]
-							track[i].handoff = append(track[i].handoff, scanHandoffArtifact{
-								CheckID: ce.chk.ID, Name: att.Name, Kind: att.Kind,
-								Digest: core.DigestBytes(data), Data: append([]byte(nil), data...),
-							})
+					if attOK {
+						reportRaw = append([]byte(nil), execRes.Stdout...)
+						fin = finalizeEvidence(rep, ce.rc.Req, ce.chk, ce.rc.IdentityVersion, baselineObj, baselineErr, baselineLoaded)
+						parseOK = true
+						for _, att := range ce.rc.Req.Attachments {
+							if isCoverageKind(att.Kind) {
+								data := attachments[att.Name]
+								track[i].handoff = append(track[i].handoff, scanHandoffArtifact{
+									CheckID: ce.chk.ID, Name: att.Name, Kind: att.Kind,
+									Digest: core.DigestBytes(data), Data: append([]byte(nil), data...),
+								})
+							}
 						}
 					}
 				}
 			}
+			if execRes.CleanupUnconfirmed || execRes.LeftoverDir != "" {
+				skipScratchCleanup = true
+			}
+			childExit = execRes.ExitCode
 		}
 		// Clean scratch copy before deciding result; keep isolated on cleanup failure.
-		if !execRes.CleanupUnconfirmed && execRes.LeftoverDir == "" {
+		if !skipScratchCleanup {
 			if cerr := a.b.CleanupDir(scratch); cerr != nil && primary == "" {
 				primary = "cleanup_unconfirmed"
 				stopSchedule = true
@@ -887,12 +982,20 @@ func (a *App) RunCheck(req CheckRequest) core.CheckOutput {
 			stopSchedule = true
 		}
 		if primary != "" {
+			before := primary
 			if reason := overrideWithReject(primary, rejectReasons); reason != "" {
 				primary = reason
 			}
+			if primary != before {
+				customNext = ""
+			}
 			item.State = "incomplete"
 			item.Reason = ptrStr(primary)
-			item.Next = nextForReason(primary)
+			if customNext != "" {
+				item.Next = customNext
+			} else {
+				item.Next = nextForReason(primary)
+			}
 			item.Metrics = placeholderMetrics(ce.rc.Req, "not_run")
 			return
 		}
@@ -905,7 +1008,7 @@ func (a *App) RunCheck(req CheckRequest) core.CheckOutput {
 		item.Source = "executed"
 		item.Covered = sortedUniqueStrings(rep.Covered)
 		item.Environment = sortedUniqueStrings(rep.Environment)
-		cc := execRes.ExitCode
+		cc := childExit
 		item.ChildExit = &cc
 		if ce.rc.Req.TestsRequired && rep.Tests != nil {
 			e := rep.Tests.Executed
@@ -914,6 +1017,9 @@ func (a *App) RunCheck(req CheckRequest) core.CheckOutput {
 		applyFinalized(item, fin)
 		track[i].violationReasons = fin.ViolationReasons
 		track[i].hadEvidence = true
+		if ce.rc.Req.Report == core.GoFormatReport && len(item.Issues) > 0 && item.Next == "" {
+			item.Next = "运行 gofmt -w -- <文件> 修复上述未格式化 Go 文件后重新检查"
+		}
 		if reg, ok := allowedPublish(ce); ok {
 			startedStr := core.FormatRFC3339UTC(started)
 			finishedStr := core.FormatRFC3339UTC(finished)
@@ -922,7 +1028,7 @@ func (a *App) RunCheck(req CheckRequest) core.CheckOutput {
 				Analysis: ce.chk.Analysis, Rule: ce.chk.Rule, Version: ce.chk.Version,
 				Input: ce.inputDigest, Tool: ce.rc.Tool, Producer: reg.Producer,
 				Generation: reg.Generation, Profile: reg.Profile,
-				Started: startedStr, Finished: finishedStr, ChildExit: execRes.ExitCode,
+				Started: startedStr, Finished: finishedStr, ChildExit: childExit,
 				Complete: true, Report: "report.json", Artifacts: attTemplates,
 			}
 			pending = append(pending, pendingReceipt{
@@ -954,7 +1060,7 @@ func (a *App) RunCheck(req CheckRequest) core.CheckOutput {
 				item.State = "incomplete"
 				item.Source = "none"
 				item.Reason = ptrStr("untrusted_command")
-				item.Next = nextForReason("untrusted_command")
+				item.Next = untrustedCommandNext(a.b.StatePath(), project, root, ce.chk)
 				item.Metrics = placeholderMetrics(ce.rc.Req, "not_run")
 				return
 			}
@@ -982,7 +1088,11 @@ func (a *App) RunCheck(req CheckRequest) core.CheckOutput {
 			if ce.rc.Req.Required {
 				item.State = "incomplete"
 				item.Reason = ptrStr("no_applicable_objects")
-				item.Next = "确认 scope 路径与文件存在，或提供可复核的不适用依据"
+				if ce.rc.Req.Report == core.GoFormatReport {
+					item.Next = "Go 格式检查范围 " + jsonArgvString(ce.chk.Scope) + " 内没有 .go 文件；调整 scope 或添加 Go 文件后重新检查"
+				} else {
+					item.Next = "确认 scope 路径内有应检文件（Go 格式检查需至少有 .go 文件），或提供可复核的不适用依据后重新检查"
+				}
 			} else {
 				item.State = "not_applicable"
 				item.Reason = ptrStr("no_applicable_objects")
@@ -1001,6 +1111,18 @@ func (a *App) RunCheck(req CheckRequest) core.CheckOutput {
 			item.Next = "修正输入或信任配置后重试"
 			item.Metrics = placeholderMetrics(ce.rc.Req, "not_run")
 			return
+		}
+		// A trusted producer that cannot seal a receipt must fail before any
+		// tool launch (never execute first and report untrusted_receipt later).
+		if ce.rc.HasTrusted && ce.rc.AuthCode == "" && frozenTP != nil && frozenTP.Producer != "" {
+			if reason, next := registrationFailure(ce.chk.ID, ce.rc.Profile); reason != "" {
+				item.State = "incomplete"
+				item.Source = "none"
+				item.Reason = ptrStr(reason)
+				item.Next = next
+				item.Metrics = placeholderMetrics(ce.rc.Req, "not_run")
+				return
+			}
 		}
 		// Reuse verification.
 		var validEvidence []*core.ReceiptEvidence
@@ -1026,7 +1148,7 @@ func (a *App) RunCheck(req CheckRequest) core.CheckOutput {
 					rejectReasons = append(rejectReasons, "stale_report")
 					continue
 				}
-				if ce.rc.Req.Report != "json-v1" {
+				if ce.rc.Req.Report != "json-v1" && ce.rc.Req.Report != core.GoFormatReport {
 					rejectReasons = append(rejectReasons, "unsupported_adapter")
 					continue
 				}
@@ -1153,7 +1275,14 @@ func (a *App) RunCheck(req CheckRequest) core.CheckOutput {
 			}
 			item.State = "incomplete"
 			item.Reason = ptrStr(primary)
-			item.Next = nextForReason(primary)
+			switch primary {
+			case "missing_entry":
+				item.Next = missingEntryNext(ce.chk)
+			case "untrusted_command":
+				item.Next = untrustedCommandNext(a.b.StatePath(), project, root, ce.chk)
+			default:
+				item.Next = nextForReason(primary)
+			}
 			item.Metrics = placeholderMetrics(ce.rc.Req, "not_run")
 			return
 		}
@@ -1164,7 +1293,14 @@ func (a *App) RunCheck(req CheckRequest) core.CheckOutput {
 			}
 			item.State = "incomplete"
 			item.Reason = ptrStr(primary)
-			item.Next = nextForReason(primary)
+			switch primary {
+			case "missing_entry":
+				item.Next = missingEntryNext(ce.chk)
+			case "untrusted_command":
+				item.Next = untrustedCommandNext(a.b.StatePath(), project, root, ce.chk)
+			default:
+				item.Next = nextForReason(primary)
+			}
 			item.Metrics = placeholderMetrics(ce.rc.Req, "not_run")
 			return
 		}
@@ -2322,14 +2458,46 @@ func overrideWithReject(primary string, rejects []string) string {
 	return primary
 }
 
+func missingEntryNext(chk core.Check) string {
+	missing := []string{}
+	if chk.Argv == nil {
+		missing = append(missing, "argv")
+	}
+	if chk.Report == nil {
+		missing = append(missing, "report")
+	}
+	return "检查 " + chk.ID + " 缺少可执行入口（" + strings.Join(missing, "/") + "）：在 .xmochi/project.json 补齐 argv 与受信 report（json-v1 或 gofmt-v1），或运行 xmochi init（交互终端）生成受支持入口；Go 项目可生成 gofmt -l 检查。"
+}
+
+func untrustedCommandNext(statePath, project, root string, chk core.Check) string {
+	trustPath := filepath.Join(statePath, "trust.json")
+	argvInfo := "无"
+	if len(chk.Argv) > 0 {
+		argvInfo = jsonArgvString(chk.Argv)
+	}
+	return "核对工作区外受保护的 " + trustPath + " 中项目 " + project + " 的检查 " + chk.ID +
+		"：需批准 root=" + canonicalPath(root) + "、argv=" + argvInfo + "、scope=" + jsonArgvString(chk.Scope) +
+		"、tool/adapter/profile 与规则摘要；可运行 xmochi init（交互终端）重新确认授权，或由维护者手工更新受保护信任策略后重试。"
+}
+
 func nextForReason(code string) string {
 	switch code {
 	case "missing_entry":
-		return "在项目配置中声明授权入口与 json-v1 报告，并完成受信策略绑定"
+		return "在 .xmochi/project.json 中补齐 argv/report（Go 项目可运行 xmochi init（交互终端）生成 gofmt 入口），并完成受信策略绑定后重新检查"
 	case "missing_tool":
-		return "安装或提供受信策略要求的项目工具与报告入口"
+		return "安装或提供受信策略要求的项目工具并确保其在 PATH 中（不会自动安装），或修正受信 argv/入口后重试"
 	case "untrusted_command":
-		return "由本机管理者在工作区外批准项目根、入口、参数与规则定义摘要"
+		return "核对工作区外受保护状态目录的 trust.json（根路径、argv、tool、adapter、ruleDigest、范围）；运行 xmochi init（交互终端）重新确认授权或由维护者修正后重试"
+	case "untrusted_receipt":
+		return "核对工作区外受保护状态目录的 registry/<project>/<producer>.json（是否存在、启用状态、profile、checks、权限）；运行 xmochi init（交互终端）重新授权或由维护者修复登记后重试；不要放宽权限"
+	case "invalid_json", "invalid_report":
+		return "检查工具输出是否符合受信报告契约（json-v1 或 gofmt-v1），修正工具输出或配置后重新检查；不要伪造通过"
+	case "no_checks":
+		return "在 .xmochi/project.json 中声明检查条目，或运行 xmochi init（交互终端）生成接入配置后重新检查"
+	case "no_applicable_objects":
+		return "确认 scope 路径内有应检文件（Go 格式检查需至少有 .go 文件），或提供可复核的不适用依据后重新检查"
+	case "config_missing":
+		return "在项目根运行 xmochi init（交互终端）生成 .xmochi/project.json，或恢复受版本管理的项目配置后重新检查"
 	case "stale_report":
 		return "当前输入已变化，旧回执不可复用；取得当前输入的新的受信证据"
 	case "duplicate_key":
@@ -2360,6 +2528,8 @@ func nextForReason(code string) string {
 		return "补充可信分支上下文或语法证据后复检"
 	case "metric_missing":
 		return "取得要求的真实指标原件后复查"
+	case "unexpected_exit", "execution_error":
+		return "检查受信命令的退出码与 stderr 诊断，修复语法/读取/环境问题后重新检查（不会自动安装工具）"
 	default:
 		return "根据缺口补齐后重新检查"
 	}
