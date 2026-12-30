@@ -144,7 +144,11 @@ func (a *App) remoteAuthorizationCheck(project, root string, cfg *core.Config, s
 	if frozenTP == nil || canonicalPath(frozenTP.Root) != canonicalPath(root) {
 		return false, "untrusted_command"
 	}
-	freshTrust, _, present, err := a.b.ReadTrust()
+	authSnap, authXE := a.readCommittedAuthState(project, "")
+	if authXE != nil {
+		return false, authXE.Code
+	}
+	freshTrust, present, err := authSnap.Trust, authSnap.TrustPresent, authSnap.TrustErr
 	if err != nil || !present || freshTrust == nil {
 		return false, "untrusted_command"
 	}
@@ -196,7 +200,11 @@ func (a *App) RunCheck(req CheckRequest) core.CheckOutput {
 		}
 		plan = p
 		project = plan.Project
-		trustCur, trustRawCur, tpresent, terr := a.b.ReadTrust()
+		trustSnap, trustBusy := a.readCommittedAuthState(project, "")
+		if trustBusy != nil {
+			return publicCheckError(runID, &project, trustBusy.Code)
+		}
+		trustCur, trustRawCur, tpresent, terr := trustSnap.Trust, trustSnap.TrustRaw, trustSnap.TrustPresent, trustSnap.TrustErr
 		if terr != nil {
 			return publicCheckError(runID, &project, "invalid_plan")
 		}
@@ -314,7 +322,11 @@ func (a *App) RunCheck(req CheckRequest) core.CheckOutput {
 			if len(cfg.Checks) == 0 {
 				return publicCheckError(runID, &project, "no_checks")
 			}
-			tr, traw, tpresent, terr := a.b.ReadTrust()
+			trSnap, txe := a.readCommittedAuthState(project, "")
+			if txe != nil {
+				return publicCheckError(runID, &project, txe.Code)
+			}
+			tr, traw, tpresent, terr := trSnap.Trust, trSnap.TrustRaw, trSnap.TrustPresent, trSnap.TrustErr
 			if terr != nil {
 				return publicCheckError(runID, &project, errCode(terr))
 			}
@@ -343,7 +355,11 @@ func (a *App) RunCheck(req CheckRequest) core.CheckOutput {
 			if len(cfg.Checks) == 0 {
 				return publicCheckError(runID, &project, "no_checks")
 			}
-			tr, traw, tpresent, terr := a.b.ReadTrust()
+			trSnap, txe := a.readCommittedAuthState(project, "")
+			if txe != nil {
+				return publicCheckError(runID, &project, txe.Code)
+			}
+			tr, traw, tpresent, terr := trSnap.Trust, trSnap.TrustRaw, trSnap.TrustPresent, trSnap.TrustErr
 			if terr != nil {
 				return publicCheckError(runID, &project, errCode(terr))
 			}
@@ -672,19 +688,24 @@ func (a *App) RunCheck(req CheckRequest) core.CheckOutput {
 			items[i].Required = true
 		}
 	}
-	// Registration cache for reuse/publish.
+	// Registration cache for reuse/publish; every read is part of a committed
+	// trust+registration snapshot under the shared state-root lock.
 	regCache := map[string]*core.Registration{}
-	loadReg := func(producer string) *core.Registration {
+	loadReg := func(producer string) (*core.Registration, *core.Error) {
 		if r, ok := regCache[producer]; ok {
-			return r
+			return r, nil
 		}
-		reg, _, _, err := a.b.ReadTrustedRegistration(project, producer)
-		if err != nil || reg == nil || reg.Project != project || reg.Producer != producer {
+		authSnap, xe := a.readCommittedAuthState(project, producer)
+		if xe != nil {
+			return nil, xe
+		}
+		reg, code := committedRegistration(authSnap, project, producer)
+		if code != "" || reg == nil || !reg.Enabled {
 			regCache[producer] = nil
-			return nil
+			return nil, nil
 		}
 		regCache[producer] = reg
-		return reg
+		return reg, nil
 	}
 	var producers []string
 	if ps, err := a.b.ListRegistrationProducers(project); err == nil {
@@ -695,20 +716,24 @@ func (a *App) RunCheck(req CheckRequest) core.CheckOutput {
 		}
 	}
 	// Collect candidates once per check.
-	collectCandidates := func() []reuseCand {
+	collectCandidates := func() ([]reuseCand, *core.Error) {
 		seen := map[string]bool{}
 		var out []reuseCand
-		add := func(prod, dir string) {
+		add := func(prod, dir string) *core.Error {
 			key := prod + "\x00" + dir
 			if seen[key] {
-				return
+				return nil
 			}
 			seen[key] = true
-			reg := loadReg(prod)
+			reg, xe := loadReg(prod)
+			if xe != nil {
+				return xe
+			}
 			if reg == nil || !reg.Enabled {
-				return
+				return nil
 			}
 			out = append(out, reuseCand{dir: dir, producer: prod, reg: reg})
+			return nil
 		}
 		for _, prod := range producers {
 			dirs, err := a.b.ScanSealedCandidates(project, prod)
@@ -716,7 +741,9 @@ func (a *App) RunCheck(req CheckRequest) core.CheckOutput {
 				continue
 			}
 			for _, d := range dirs {
-				add(prod, d)
+				if xe := add(prod, d); xe != nil {
+					return nil, xe
+				}
 			}
 		}
 		for _, clue := range req.Reuse {
@@ -725,7 +752,9 @@ func (a *App) RunCheck(req CheckRequest) core.CheckOutput {
 			}
 			for _, prod := range producers {
 				if d, err := a.b.LocateCandidate(project, prod, clue); err == nil {
-					add(prod, d)
+					if xe := add(prod, d); xe != nil {
+						return nil, xe
+					}
 				}
 			}
 		}
@@ -735,15 +764,22 @@ func (a *App) RunCheck(req CheckRequest) core.CheckOutput {
 			}
 			return out[i].dir < out[j].dir
 		})
-		return out
+		return out, nil
 	}
-	candidates := collectCandidates()
+	candidates, candBusy := collectCandidates()
+	if candBusy != nil {
+		return publicCheckError(runID, &project, candBusy.Code)
+	}
 	var preflightReg *core.Registration
 	var preflightRegRaw []byte
 	var preflightRegPresent bool
 	var preflightRegErr error
 	if frozenTP != nil && frozenTP.Producer != "" {
-		preflightReg, preflightRegRaw, preflightRegPresent, preflightRegErr = a.b.ReadTrustedRegistration(project, frozenTP.Producer)
+		preflightAuth, pxe := a.readCommittedAuthState(project, frozenTP.Producer)
+		if pxe != nil {
+			return publicCheckError(runID, &project, pxe.Code)
+		}
+		preflightReg, preflightRegRaw, preflightRegPresent, preflightRegErr = preflightAuth.Reg, preflightAuth.RegRaw, preflightAuth.RegPresent, preflightAuth.RegErr
 	}
 	validateRegistration := func(reg *core.Registration, raw []byte, present bool, rerr error, checkID, profile string, baseline *core.Registration) (string, string) {
 		if frozenTP == nil || frozenTP.Producer == "" {
@@ -794,12 +830,14 @@ func (a *App) RunCheck(req CheckRequest) core.CheckOutput {
 	registrationFailure := func(checkID, profile string) (string, string) {
 		return validateRegistration(preflightReg, preflightRegRaw, preflightRegPresent, preflightRegErr, checkID, profile, nil)
 	}
-	registrationLaunchFailure := func(checkID, profile string) (string, string) {
+	registrationLaunchFailure := func(authSnap *committedAuthState, checkID, profile string) (string, string) {
 		if frozenTP == nil || frozenTP.Producer == "" {
 			return "", ""
 		}
-		reg, raw, present, err := a.b.ReadTrustedRegistration(project, frozenTP.Producer)
-		return validateRegistration(reg, raw, present, err, checkID, profile, preflightReg)
+		if authSnap == nil {
+			return "state_busy", nextForReason("state_busy")
+		}
+		return validateRegistration(authSnap.Reg, authSnap.RegRaw, authSnap.RegPresent, authSnap.RegErr, checkID, profile, preflightReg)
 	}
 
 	type itemTrack struct {
@@ -828,13 +866,28 @@ func (a *App) RunCheck(req CheckRequest) core.CheckOutput {
 	}
 	var pending []pendingReceipt
 	stopSchedule := false
-	allowedPublish := func(ce *checkEntry) (*core.Registration, bool) {
+	stateBusySeen := false
+	noteStateBusy := func() {
+		stateBusySeen = true
+		stopSchedule = true
+	}
+	allowedPublish := func(ce *checkEntry) (*core.Registration, bool, *core.Error) {
 		if frozenTP == nil || frozenTP.Producer == "" || !ce.rc.HasTrusted || ce.rc.AuthCode != "" {
-			return nil, false
+			return nil, false, nil
 		}
-		reg, _, _, err := a.b.ReadTrustedRegistration(project, frozenTP.Producer)
-		if err != nil || reg == nil || !reg.Enabled || reg.Project != project || reg.Producer != frozenTP.Producer || reg.Profile != ce.rc.Profile {
-			return nil, false
+		authSnap, xe := a.readCommittedAuthState(project, frozenTP.Producer)
+		if xe != nil {
+			return nil, false, xe
+		}
+		if ok, _ := a.committedTrustMatchesCheck(authSnap, project, root, cfg, snap, ce); !ok {
+			return nil, false, nil
+		}
+		reg, code := committedRegistration(authSnap, project, frozenTP.Producer)
+		if code != "" || reg == nil || !reg.Enabled || reg.Project != project || reg.Producer != frozenTP.Producer || reg.Profile != ce.rc.Profile {
+			return nil, false, nil
+		}
+		if preflightReg != nil && preflightRegErr == nil && reg.Generation != preflightReg.Generation {
+			return nil, false, nil
 		}
 		ok := false
 		for _, c := range reg.Checks {
@@ -844,16 +897,24 @@ func (a *App) RunCheck(req CheckRequest) core.CheckOutput {
 			}
 		}
 		if !ok {
-			return nil, false
+			return nil, false, nil
 		}
-		return reg, true
+		return reg, true, nil
 	}
 	// authorizeLaunch re-reads the latest protected trust, registration, tool
 	// identity and bound workspace inputs at every native tool launch boundary
 	// (including each gofmt chunk). On denial the caller must not start a
 	// process.
 	authorizeLaunch := func(ce *checkEntry, item *core.Item) (bool, string, string) {
-		freshTrust, _, present, err := a.b.ReadTrust()
+		launchProducer := ""
+		if frozenTP != nil {
+			launchProducer = frozenTP.Producer
+		}
+		authSnap, authXE := a.readCommittedAuthState(project, launchProducer)
+		if authXE != nil {
+			return false, authXE.Code, nextForReason(authXE.Code)
+		}
+		freshTrust, present, err := authSnap.Trust, authSnap.TrustPresent, authSnap.TrustErr
 		if err != nil || !present || freshTrust == nil {
 			return false, "untrusted_command", untrustedCommandNext(a.b.StatePath(), project, root, ce.chk)
 		}
@@ -882,7 +943,7 @@ func (a *App) RunCheck(req CheckRequest) core.CheckOutput {
 			return false, "untrusted_command", untrustedCommandNext(a.b.StatePath(), project, root, ce.chk)
 		}
 		if frozenTP != nil && frozenTP.Producer != "" {
-			if reason, next := registrationLaunchFailure(ce.chk.ID, rcNow.Profile); reason != "" {
+			if reason, next := registrationLaunchFailure(authSnap, ce.chk.ID, rcNow.Profile); reason != "" {
 				ce.rc.Req = rcNow.Req
 				return false, reason, next
 			}
@@ -930,13 +991,21 @@ func (a *App) RunCheck(req CheckRequest) core.CheckOutput {
 		var started, finished time.Time
 		if ce.rc.Req.Report == core.GoFormatReport {
 			authNext := ""
+			authBusy := false
 			res := a.runGofmtCheck(scratch, workdir, ce.rc.Argv, ce.expected, ce.chk, ce.rc.Tool,
 				time.Duration(ce.rc.Req.TimeoutSeconds)*time.Second, req.Cancel,
 				func() (bool, string) {
 					ok, reason, next := authorizeLaunch(ce, item)
 					authNext = next
+					if !ok && reason == "state_busy" {
+						noteStateBusy()
+						authBusy = true
+					}
 					return ok, reason
 				})
+			if authBusy {
+				stopSchedule = true
+			}
 			started, finished = res.started, res.finished
 			if res.stop {
 				stopSchedule = true
@@ -970,6 +1039,9 @@ func (a *App) RunCheck(req CheckRequest) core.CheckOutput {
 			}
 		} else {
 			if authorized, reason, next := authorizeLaunch(ce, item); !authorized {
+				if reason == "state_busy" {
+					noteStateBusy()
+				}
 				if cerr := a.b.CleanupDir(scratch); cerr != nil {
 					reason = "cleanup_unconfirmed"
 					next = "清理受信命令隔离目录失败（" + cerr.Error() + "）；未完成检查，未发布回执；请检查缓存目录后重试"
@@ -1127,7 +1199,19 @@ func (a *App) RunCheck(req CheckRequest) core.CheckOutput {
 		if ce.rc.Req.Report == core.GoFormatReport && len(item.Issues) > 0 && item.Next == "" {
 			item.Next = "运行 gofmt -w -- <文件> 修复上述未格式化 Go 文件后重新检查"
 		}
-		if reg, ok := allowedPublish(ce); ok {
+		reg, ok, publishXE := allowedPublish(ce)
+		if publishXE != nil {
+			clearItemInvalid(item, ce, publishXE.Code)
+			item.Next = nextForReason(publishXE.Code)
+			item.Metrics = placeholderMetrics(ce.rc.Req, "not_run")
+			track[i].reused = nil
+			track[i].violationReasons = nil
+			track[i].hadEvidence = false
+			track[i].handoff = nil
+			noteStateBusy()
+			return
+		}
+		if ok {
 			startedStr := core.FormatRFC3339UTC(started)
 			finishedStr := core.FormatRFC3339UTC(finished)
 			rcpt := &core.Receipt{
@@ -1245,7 +1329,24 @@ func (a *App) RunCheck(req CheckRequest) core.CheckOutput {
 				if pc, ok := a.b.PeekReceiptCheck(cand.dir); ok && pc != ce.chk.ID {
 					continue
 				}
-				ev, xe := a.b.VerifyReceiptStructure(project, cand.producer, cand.reg, cand.dir, now)
+				authSnap, axe := a.readCommittedAuthState(project, cand.producer)
+				if axe != nil {
+					clearItemInvalid(item, ce, axe.Code)
+					item.Next = nextForReason(axe.Code)
+					item.Metrics = placeholderMetrics(ce.rc.Req, "not_run")
+					noteStateBusy()
+					return
+				}
+				reg, regCode := committedRegistration(authSnap, project, cand.producer)
+				if regCode != "" {
+					rejectReasons = append(rejectReasons, regCode)
+					continue
+				}
+				if !reg.Enabled {
+					rejectReasons = append(rejectReasons, "stale_report")
+					continue
+				}
+				ev, xe := a.b.VerifyReceiptStructure(project, cand.producer, reg, cand.dir, now)
 				if xe != nil {
 					rejectReasons = append(rejectReasons, xe.Code)
 					continue
@@ -1449,20 +1550,6 @@ func (a *App) RunCheck(req CheckRequest) core.CheckOutput {
 	// producer registrations together.
 	invalidatedItems := map[string]bool{}
 	var finalPolicyReasons []string
-	freshRegistrationFor := func(producer string) (*core.Registration, string) {
-		reg, _, _, err := a.b.ReadTrustedRegistration(project, producer)
-		if err != nil {
-			code := errCode(err)
-			if code == "" || code == "error" || code == "not_found" {
-				code = "untrusted_receipt"
-			}
-			return nil, code
-		}
-		if reg == nil || reg.Project != project || reg.Producer != producer {
-			return nil, "untrusted_receipt"
-		}
-		return reg, ""
-	}
 	pendingFor := func(itemID string) *pendingReceipt {
 		for i := range pending {
 			if pending[i].itemID == itemID {
@@ -1471,8 +1558,15 @@ func (a *App) RunCheck(req CheckRequest) core.CheckOutput {
 		}
 		return nil
 	}
-	verifyReusedFresh := func(ev *core.ReceiptEvidence) (bool, string) {
-		reg, code := freshRegistrationFor(ev.Producer)
+	verifyReusedFresh := func(ce *checkEntry, ev *core.ReceiptEvidence) (bool, string) {
+		authSnap, xe := a.readCommittedAuthState(project, ev.Producer)
+		if xe != nil {
+			return false, xe.Code
+		}
+		if ok, reason := a.committedTrustMatchesCheck(authSnap, project, root, cfg, snap, ce); !ok {
+			return false, reason
+		}
+		reg, code := committedRegistration(authSnap, project, ev.Producer)
 		if reg == nil {
 			return false, code
 		}
@@ -1488,7 +1582,14 @@ func (a *App) RunCheck(req CheckRequest) core.CheckOutput {
 		if frozenTP == nil || frozenTP.Producer == "" {
 			return true, ""
 		}
-		reg, code := freshRegistrationFor(frozenTP.Producer)
+		authSnap, axe := a.readCommittedAuthState(project, frozenTP.Producer)
+		if axe != nil {
+			return false, axe.Code
+		}
+		if ok, reason := a.committedTrustMatchesCheck(authSnap, project, root, cfg, snap, ce); !ok {
+			return false, reason
+		}
+		reg, code := committedRegistration(authSnap, project, frozenTP.Producer)
 		if reg == nil {
 			return false, code
 		}
@@ -1815,6 +1916,9 @@ func (a *App) RunCheck(req CheckRequest) core.CheckOutput {
 				if reason == "" {
 					reason = "untrusted_command"
 				}
+				if reason == "state_busy" {
+					noteStateBusy()
+				}
 				rr = makeRemoteOutcome(remoteKindBlocked, []string{reason}, nil, nil)
 			} else if autoRun {
 				if reason := a.autoAuthorizationFreshReason(autoState, project, root); reason != "" {
@@ -1827,6 +1931,9 @@ func (a *App) RunCheck(req CheckRequest) core.CheckOutput {
 						if ok, reason := localAuthorized(); !ok {
 							if reason == "" {
 								reason = "untrusted_command"
+							}
+							if reason == "state_busy" {
+								noteStateBusy()
 							}
 							return false, reason
 						}
@@ -1856,6 +1963,9 @@ func (a *App) RunCheck(req CheckRequest) core.CheckOutput {
 			postAuthOK = false
 			if reason == "" {
 				reason = "untrusted_command"
+			}
+			if reason == "state_busy" {
+				noteStateBusy()
 			}
 			for i, ce := range entries {
 				if !ce.affected && items[i].State == "not_applicable" {
@@ -1929,10 +2039,22 @@ func (a *App) RunCheck(req CheckRequest) core.CheckOutput {
 		}
 	}
 	// Final policy/registration boundary after executions and retries.
+	localProducer := ""
+	if frozenTP != nil {
+		localProducer = frozenTP.Producer
+	}
 	for pass := 0; pass < 2; pass++ {
+		if stateBusySeen {
+			break
+		}
 		allowRetry := pass == 0
 		anyRetry := false
-		freshTrust, freshTrustRaw, freshTrustPresent, freshTrustErr := a.b.ReadTrust()
+		passAuth, passXE := a.readCommittedAuthState(project, localProducer)
+		if passXE != nil {
+			noteStateBusy()
+			break
+		}
+		freshTrust, freshTrustRaw, freshTrustPresent, freshTrustErr := passAuth.Trust, passAuth.TrustRaw, passAuth.TrustPresent, passAuth.TrustErr
 		freshTrustDigest := "absent"
 		if freshTrustPresent {
 			freshTrustDigest = core.DigestBytes(freshTrustRaw)
@@ -1958,6 +2080,9 @@ func (a *App) RunCheck(req CheckRequest) core.CheckOutput {
 		}
 		policyChanged := trustChanged || accessLost
 		for i, ce := range entries {
+			if stateBusySeen {
+				break
+			}
 			item := &items[i]
 			if !ce.affected && item.State == "not_applicable" {
 				continue
@@ -2021,9 +2146,12 @@ func (a *App) RunCheck(req CheckRequest) core.CheckOutput {
 			}
 			if item.Source == "reused" && track[i].reused != nil {
 				ev := track[i].reused
-				ok, reason := verifyReusedFresh(ev)
+				ok, reason := verifyReusedFresh(ce, ev)
 				if !ok {
-					if allowRetry && !stopSchedule && !track[i].retried && !ce.rc.MissingEntry && ce.rc.AuthCode == "" && ce.rc.HasTrusted && ce.inputDigest != "" {
+					if reason == "state_busy" {
+						noteStateBusy()
+					}
+					if allowRetry && !stateBusySeen && !stopSchedule && !track[i].retried && reason != "state_busy" && !ce.rc.MissingEntry && ce.rc.AuthCode == "" && ce.rc.HasTrusted && ce.inputDigest != "" {
 						track[i].retried = true
 						resetItemForRetry(item, ce)
 						track[i].reused = nil
@@ -2039,7 +2167,7 @@ func (a *App) RunCheck(req CheckRequest) core.CheckOutput {
 						track[i].hadEvidence = false
 						track[i].handoff = nil
 						invalidatedItems[ce.chk.ID] = true
-						if item.Required {
+						if item.Required || reason == "state_busy" {
 							finalPolicyReasons = append(finalPolicyReasons, reason)
 						}
 					}
@@ -2049,18 +2177,21 @@ func (a *App) RunCheck(req CheckRequest) core.CheckOutput {
 			if item.Source == "executed" {
 				ok, reason := verifyExecutedFresh(ce, ce.chk.ID)
 				if !ok {
+					if reason == "state_busy" {
+						noteStateBusy()
+					}
 					clearItemInvalid(item, ce, reason)
 					track[i].violationReasons = nil
 					track[i].hadEvidence = false
 					track[i].handoff = nil
 					invalidatedItems[ce.chk.ID] = true
-					if item.Required {
+					if item.Required || reason == "state_busy" {
 						finalPolicyReasons = append(finalPolicyReasons, reason)
 					}
 				}
 			}
 		}
-		if !anyRetry {
+		if !anyRetry || stateBusySeen {
 			break
 		}
 	}
@@ -2112,7 +2243,11 @@ func (a *App) RunCheck(req CheckRequest) core.CheckOutput {
 		}
 	} else {
 		driftReasons, driftAny = runInputDriftCheck()
-		authPrePublish, _ = localAuthorized()
+		var authPreReason string
+		authPrePublish, authPreReason = localAuthorized()
+		if !authPrePublish && authPreReason == "state_busy" {
+			noteStateBusy()
+		}
 	}
 	remoteResolved := a.resolveRemoteFromTask(project, remoteTask)
 	// Stage pending receipts for surviving items in the hidden staging area,
@@ -2133,7 +2268,7 @@ func (a *App) RunCheck(req CheckRequest) core.CheckOutput {
 			}
 		}
 	}
-	suppressReceipts := autoAuthFailed || deferredFallbackFailed
+	suppressReceipts := autoAuthFailed || deferredFallbackFailed || stateBusySeen
 	if remoteScan != nil {
 		for _, r := range remoteScan.public.Reasons {
 			switch r {
@@ -2148,6 +2283,9 @@ func (a *App) RunCheck(req CheckRequest) core.CheckOutput {
 		pending = nil
 	}
 	for _, pr := range pending {
+		if stateBusySeen {
+			break
+		}
 		var item *core.Item
 		var ce *checkEntry
 		var idx int
@@ -2162,7 +2300,12 @@ func (a *App) RunCheck(req CheckRequest) core.CheckOutput {
 		if item == nil || ce == nil || item.State == "incomplete" {
 			continue
 		}
-		publishTrust, publishTrustRaw, publishPresent, publishErr := a.b.ReadTrust()
+		publishSnap, publishBusy := a.readCommittedAuthState(project, pr.producer)
+		if publishBusy != nil {
+			noteStateBusy()
+			break
+		}
+		publishTrust, publishTrustRaw, publishPresent, publishErr := publishSnap.Trust, publishSnap.TrustRaw, publishSnap.TrustPresent, publishSnap.TrustErr
 		publishDigest := "absent"
 		if publishPresent {
 			publishDigest = core.DigestBytes(publishTrustRaw)
@@ -2206,7 +2349,7 @@ func (a *App) RunCheck(req CheckRequest) core.CheckOutput {
 				continue
 			}
 		}
-		reg, regReason := freshRegistrationFor(pr.producer)
+		reg, regReason := committedRegistration(publishSnap, project, pr.producer)
 		if reg == nil || !reg.Enabled || reg.Generation != pr.gen || reg.Profile != pr.profile || reg.Project != project || reg.Producer != frozenTP.Producer {
 			if regReason == "" {
 				regReason = "stale_report"
@@ -2257,6 +2400,12 @@ func (a *App) RunCheck(req CheckRequest) core.CheckOutput {
 			stagedReceipts = append(stagedReceipts, stagedReceiptRef{itemID: pr.itemID, token: token})
 		}
 	}
+	if stateBusySeen {
+		for _, st := range stagedReceipts {
+			_ = a.b.DiscardStagedReceipt(st.token)
+		}
+		stagedReceipts = nil
+	}
 	// Final post-seal verification before decision: recheck this run's input
 	// snapshot/references, local authorization, Sonar binding/trust and
 	// credential reference. Any change invalidates just-published receipts and
@@ -2271,6 +2420,9 @@ func (a *App) RunCheck(req CheckRequest) core.CheckOutput {
 		invalidateRemoteDerived(remoteKindIncomplete, []string{"input_changed"})
 	}
 	finalAuthOK, finalAuthReason := localAuthorized()
+	if !finalAuthOK && finalAuthReason == "state_busy" {
+		noteStateBusy()
+	}
 	if authPrePublish && !finalAuthOK {
 		if finalAuthReason == "" {
 			finalAuthReason = "untrusted_command"
@@ -2329,6 +2481,33 @@ func (a *App) RunCheck(req CheckRequest) core.CheckOutput {
 				finalInvalidation = true
 				invalidateRemoteWithReason(reason)
 			}
+		}
+	}
+	if stateBusySeen {
+		finalInvalidation = true
+		finalPolicyReasons = append(finalPolicyReasons, "state_busy")
+		pending = nil
+		for _, st := range stagedReceipts {
+			_ = a.b.DiscardStagedReceipt(st.token)
+		}
+		stagedReceipts = nil
+		for i, ce := range entries {
+			if !ce.affected && items[i].State == "not_applicable" {
+				continue
+			}
+			clearItemInvalid(&items[i], ce, "state_busy")
+			items[i].Next = nextForReason("state_busy")
+			track[i].reused = nil
+			track[i].violationReasons = nil
+			track[i].hadEvidence = false
+			track[i].handoff = nil
+			invalidatedItems[ce.chk.ID] = true
+			if deduped[ce.chk.ID] {
+				delete(deduped, ce.chk.ID)
+			}
+		}
+		if remoteScan != nil {
+			invalidateRemoteWithReason("state_busy")
 		}
 	}
 	if finalInvalidation {
@@ -2686,6 +2865,8 @@ func nextForReason(code string) string {
 		return "检查输出超过限额，确认工具未异常输出后重试"
 	case "process_leak":
 		return "子进程派生了未回收的后代，修复后重试"
+	case "state_busy":
+		return "共享状态根有活动 init 事务或未恢复的事务日志，无法确认原子授权视图；未启动工具、未发布回执。请稍后重试，或完成/恢复该 init 事务后重新运行 xmochi check --full"
 	case "cleanup_unconfirmed":
 		return "进程边界或副本清理未确认，已隔离残留目录，停止后续不安全调用"
 	case "canceled":

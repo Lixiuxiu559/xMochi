@@ -535,8 +535,8 @@ func cleanupEmptyDirs(dirs []string) {
 	}
 }
 
-// AcquireLock uses an OS exclusive lock outside the workspace.
-func (e *Env) AcquireLock(name string) (func(), error) {
+// openNamedLock validates and opens one OS lock file outside the workspace.
+func (e *Env) openNamedLock(name string) (*os.File, error) {
 	if !SafeSegment(name) {
 		return nil, xerr("invalid_value", "invalid lock name")
 	}
@@ -558,7 +558,12 @@ func (e *Env) AcquireLock(name string) (func(), error) {
 	} else if !os.IsNotExist(err) {
 		return nil, err
 	}
-	f, err := openLockFile(p)
+	return openLockFile(p)
+}
+
+// AcquireLock uses an OS exclusive lock outside the workspace.
+func (e *Env) AcquireLock(name string) (func(), error) {
+	f, err := e.openNamedLock(name)
 	if err != nil {
 		return nil, err
 	}
@@ -566,6 +571,27 @@ func (e *Env) AcquireLock(name string) (func(), error) {
 		_ = f.Close()
 		if errors.Is(err, errLockBusy) {
 			return nil, xerr("lock_busy", "project write lock is held by another process")
+		}
+		return nil, err
+	}
+	return func() {
+		_ = unlockFile(f)
+		_ = f.Close()
+	}, nil
+}
+
+// AcquireSharedLock uses an OS shared lock outside the workspace so multiple
+// readers can hold a consistent committed view concurrently while a writer is
+// excluded. It never blocks.
+func (e *Env) AcquireSharedLock(name string) (func(), error) {
+	f, err := e.openNamedLock(name)
+	if err != nil {
+		return nil, err
+	}
+	if err := lockSharedNoWait(f); err != nil {
+		_ = f.Close()
+		if errors.Is(err, errLockBusy) {
+			return nil, xerr("lock_busy", "shared read lock is held exclusively by another process")
 		}
 		return nil, err
 	}

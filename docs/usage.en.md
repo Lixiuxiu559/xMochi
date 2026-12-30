@@ -292,6 +292,8 @@ Exit codes: `0` = `pass`; `1` = `violation`; `2` = `incomplete` (incomplete work
 
 When incremental mode has no changes or checkable objects, no tool runs: text output prints a notice that there are no incremental changes and suggests `xmochi check --full` for the first full check, JSON may include an optional top-level `notice` field, and items are `not_applicable`/`none`; `status:"pass"`/exit 0 here only means no incremental check ran, not that the first full check succeeded. Use `xmochi check --full` for the first full check.
 
+- A running `check` reads `trust.json` and the relevant producer registration from one committed snapshot under the shared state-root read lock at initial preflight, every launch (including each `gofmt` chunk), reuse candidate verification, before staging a receipt, and before final publication; an active init transaction/exclusive lock or unrecovered journal fails closed with `state_busy`, stopping later launches/checks and sealing no receipt; a new check works normally after the transaction completes or recovers.
+
 Built-in Go format checks (`report:"gofmt-v1"`):
 
 - The adapter passes the actual `.go` files in scope to `gofmt -l -- <files>` in bounded chunks (never reads stdin, never invokes with no files, does not guess recursion), so `expected`/`covered` contain only those `.go` files and never non-Go files.

@@ -19,6 +19,7 @@ type Backend interface {
 	CreateScratchDir(prefix string) (string, error)
 	CleanupDir(path string) error
 	AcquireLock(name string) (func(), error)
+	AcquireSharedLock(name string) (func(), error)
 	ReadConfig(root string) (*core.Config, []byte, bool, error)
 	ReadConfigStaged(root string) (*core.Config, []byte, bool, error)
 	ParseConfigRaw(raw []byte) (*core.Config, *core.Error)

@@ -8,6 +8,7 @@ import (
 	"path/filepath"
 	"reflect"
 	"strings"
+	"time"
 
 	"github.com/Lixiuxiu559/xMochi/internal/core"
 )
@@ -56,11 +57,30 @@ func (a *App) stateRootLockName() string {
 }
 
 func (a *App) acquireStateSessionLock() (func(), *core.Error) {
-	unlock, err := a.b.AcquireLock(a.stateRootLockName())
-	if err != nil {
-		return nil, core.NewError(errCode(err), "无法获取共享状态根锁："+err.Error())
+	name := a.stateRootLockName()
+	deadline := time.Now().Add(150 * time.Millisecond)
+	for {
+		unlock, err := a.b.AcquireLock(name)
+		if err == nil {
+			return unlock, nil
+		}
+		if errCode(err) != "lock_busy" {
+			return nil, core.NewError(errCode(err), "无法获取共享状态根锁："+err.Error())
+		}
+		// If a shared lock can still be taken, the current holder is only a
+		// short-lived committed-state reader, not another exclusive writer.
+		// Retry briefly for readers; exclusive writers fail immediately so
+		// competing init transactions still conflict without waiting.
+		sharedUnlock, sharedErr := a.b.AcquireSharedLock(name)
+		if sharedErr != nil {
+			return nil, core.NewError("lock_busy", "无法获取共享状态根锁：写锁被其他 init 事务占用")
+		}
+		sharedUnlock()
+		if time.Now().After(deadline) {
+			return nil, core.NewError("lock_busy", "无法获取共享状态根锁：等待并发只读检查释放共享读锁超时")
+		}
+		time.Sleep(2 * time.Millisecond)
 	}
-	return unlock, nil
 }
 
 // recoverPendingInitTransaction rolls back an interrupted interactive init

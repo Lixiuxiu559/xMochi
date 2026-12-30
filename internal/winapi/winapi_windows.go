@@ -144,6 +144,26 @@ func LockExclusiveNoWait(f *os.File) error {
 	return nil
 }
 
+// LockSharedNoWait takes a non-blocking shared byte-range lock on the file
+// handle. It returns ErrLockBusy when another handle holds an exclusive lock.
+func LockSharedNoWait(f *os.File) error {
+	h := syscall.Handle(f.Fd())
+	var ov syscall.Overlapped
+	r1, _, callErr := procLockFileEx.Call(uintptr(h), lockfileFailImmediately, 0, 1, 0, uintptr(unsafe.Pointer(&ov)))
+	if r1 == 0 {
+		if errno, ok := callErr.(syscall.Errno); ok {
+			if errno == errorLockViolation || errno == errorSharingViolation {
+				return ErrLockBusy
+			}
+		}
+		if callErr == nil {
+			callErr = syscall.EINVAL
+		}
+		return callErr
+	}
+	return nil
+}
+
 // Unlock releases the byte-range lock held by f.
 func Unlock(f *os.File) error {
 	h := syscall.Handle(f.Fd())

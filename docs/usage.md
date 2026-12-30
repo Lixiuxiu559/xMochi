@@ -292,6 +292,8 @@ xmochi check --remote-scan --scanner /abs/path/sonar-scanner [--remote-timeout 1
 
 增量模式没有任何变化或可检对象时，不执行任何工具：文本输出会提示“无增量变化，未执行任何检查…首次完整体检请运行 `xmochi check --full`”，JSON 顶层可带可选 `notice` 字段，分项为 `not_applicable`/`none`；此时的 `status:"pass"`/退出 0 只表示本次没有增量检查，不代表首次完整体检已执行，首次完整体检请运行 `xmochi check --full`。
 
+- 运行中的 `check` 在初始预检、每次启动（含 `gofmt` 每个分块）、复用候选验证、写回执前及最终发布前复核，均通过状态根共享读锁读取同一已提交快照的 `trust.json` 与该 producer 登记；存在活动 init 事务/独占锁或未恢复 journal 时以 `state_busy` 失败关闭，不启动后续工具、不封存回执并停止后续检查；事务完成或恢复后新检查正常。
+
 Go 格式检查（`report:"gofmt-v1"`）的条目行为：
 
 - 适配器只把当前 scope 内实际 `.go` 文件按参数上限分块传给 `gofmt -l -- <files>`（不读 stdin、不调用空参数、不递归猜测），`expected`/`covered` 仅包含这些 `.go` 文件；非 Go 文件不在覆盖声明中。

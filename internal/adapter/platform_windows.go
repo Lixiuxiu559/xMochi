@@ -54,6 +54,16 @@ func lockExclusiveNoWait(f *os.File) error {
 	return nil
 }
 
+func lockSharedNoWait(f *os.File) error {
+	if err := winapi.LockSharedNoWait(f); err != nil {
+		if errors.Is(err, winapi.ErrLockBusy) {
+			return errLockBusy
+		}
+		return err
+	}
+	return nil
+}
+
 func unlockFile(f *os.File) error {
 	return winapi.Unlock(f)
 }
