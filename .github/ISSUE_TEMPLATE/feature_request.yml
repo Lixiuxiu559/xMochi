@@ -1,0 +1,41 @@
+name: Feature request
+description: Suggest a focused improvement or new capability for xMochi
+title: "[Feature]: "
+labels: ["enhancement"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Use this form for focused feature requests. Do not include tokens, credentials, secrets, or private paths. Security issues should follow SECURITY.md instead.
+  - type: textarea
+    id: problem
+    attributes:
+      label: Problem or scenario
+      description: What workflow or problem are you trying to solve, and what is missing today?
+    validations:
+      required: true
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Proposed solution
+      description: Describe the behavior or interface you propose.
+    validations:
+      required: true
+  - type: textarea
+    id: alternatives
+    attributes:
+      label: Alternatives considered
+      description: Other approaches or workarounds you tried.
+    validations:
+      required: false
+  - type: checkboxes
+    id: scope
+    attributes:
+      label: Scope check
+      options:
+        - label: I searched existing issues and did not find the same request.
+          required: true
+        - label: I checked README and docs/usage and understand current scope and limitations (local-first CLI, json-v1 adapter, no automatic analyzer installation, no formal baseline writes, no server/platform).
+          required: true
+        - label: This request contains no tokens, credentials, secrets, or sensitive private data.
+          required: true

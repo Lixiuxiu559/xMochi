@@ -1,0 +1,437 @@
+# xMochi Usage Guide
+
+[简体中文](usage.md) | [Back to README](../README.en.md)
+
+This guide is for users and project maintainers who have seen the first-use paths. It covers installation and upgrades, protected configuration, daily checks, baseline candidates, Sonar integration, same-repository worktrees, error recovery, and platform boundaries. For first-run examples, see [README](../README.en.md) and [examples/quickstart.sh](../examples/quickstart.sh) / [examples/quickstart.ps1](../examples/quickstart.ps1).
+
+## Installation, upgrades, and uninstall
+
+### Release assets and installer scripts
+
+Formal Releases provide six assets for macOS, Linux, and Windows on `amd64`/`arm64`:
+
+| Platform | Architecture | Asset file |
+| --- | --- | --- |
+| macOS (`darwin`) | `amd64` | `xmochi_darwin_amd64.tar.gz` |
+| macOS (`darwin`) | `arm64` | `xmochi_darwin_arm64.tar.gz` |
+| Linux (`linux`) | `amd64` | `xmochi_linux_amd64.tar.gz` |
+| Linux (`linux`) | `arm64` | `xmochi_linux_arm64.tar.gz` |
+| Windows (`windows`) | `amd64` | `xmochi_windows_amd64.zip` |
+| Windows (`windows`) | `arm64` | `xmochi_windows_arm64.zip` |
+
+Each Release also includes `checksums.txt` (six lines of `<sha256>  <asset>`, sorted by filename). Each archive contains exactly one executable: `xmochi` on Unix, `xmochi.exe` on Windows.
+
+The only official user installation entry is the script at the repository root (no package-manager or direct-binary installation route is provided). Review the script before running it; do not use `curl | sh` or execute unreviewed remote scripts. Clone the repository or download only the single script into an empty directory from fixed tag `v0.3.0`:
+
+Clone the repository:
+
+```sh
+git clone https://github.com/Lixiuxiu559/xMochi.git
+cd xMochi
+./install.sh
+```
+
+```powershell
+git clone https://github.com/Lixiuxiu559/xMochi.git
+Set-Location xMochi
+.\install.ps1
+```
+
+No checkout (single-file download into an empty directory; the script comes from fixed tag `v0.3.0`):
+
+```sh
+mkdir xmochi-install && cd xmochi-install
+curl -fsSLo install.sh https://raw.githubusercontent.com/Lixiuxiu559/xMochi/v0.3.0/install.sh
+less install.sh    # or cat install.sh to review the script
+sh install.sh
+```
+
+```powershell
+New-Item -ItemType Directory -Path xmochi-install | Out-Null
+Set-Location xmochi-install
+Invoke-WebRequest -UseBasicParsing -Uri https://raw.githubusercontent.com/Lixiuxiu559/xMochi/v0.3.0/install.ps1 -OutFile install.ps1
+Get-Content .\install.ps1    # review the script
+.\install.ps1
+```
+
+The installer script itself does not change with the examples; still follow its PATH hints and confirm the version.
+
+- `install.sh` requires `sh`, `awk`, `mktemp`, `tar`, `curl` or `wget`, and `sha256sum` or `shasum`; it supports macOS/Linux.
+- `install.ps1` requires PowerShell 5.1+ and supports Windows; no extra tools are needed.
+- Both download the matching asset and `checksums.txt` from `https://github.com/Lixiuxiu559/xMochi/releases/latest/download`, strictly verify archive structure, SHA-256, and the staged executable, then atomically replace the target.
+- Default install locations: macOS/Linux `$HOME/.local/bin/xmochi`; Windows `%LOCALAPPDATA%\Programs\xmochi\bin\xmochi.exe`. No administrator/root privileges are needed; `PATH`, shell profiles, and the registry are not modified. If the directory is not in `PATH`, the script prints copyable session-level setup commands and permanent setup hints.
+- Any failure preserves the existing installation and exits non-zero; re-run the script to upgrade/reinstall. On Windows, if an in-use old file cannot be removed immediately, a `.xmochi-old-*` backup is kept with a warning and can be deleted after exiting `xmochi`.
+- The scripts accept no extra arguments.
+
+Install-related environment variables:
+
+| Variable | Effect |
+| --- | --- |
+| `XMOCHI_INSTALL_DIR` | Override the install directory (POSIX: absolute path, not root; Windows: absolute drive/UNC path, not a device path or drive root; symlink/reparse-point targets or directories are rejected) |
+| `XMOCHI_RELEASE_BASE_URL` | Override the installer download base URL (defaults to the public latest Release URL; the same asset naming, verification, and installation flow still applies) |
+
+### Example script acquisition (on main, not in the v0.3.0 tag)
+
+`examples/quickstart.sh` and `examples/quickstart.ps1` are new examples on `main` with this documentation change, **not in the `v0.3.0` tag**; example links and downloads point only to the current `main` paths, and `xmochi` must be installed first. Run from the repository root or download a single file into an empty directory, review it, and run it:
+
+```sh
+# repository root
+sh examples/quickstart.sh
+# or single-file download into an empty directory
+mkdir xmochi-quickstart && cd xmochi-quickstart
+curl -fsSLo quickstart.sh https://raw.githubusercontent.com/Lixiuxiu559/xMochi/main/examples/quickstart.sh
+less quickstart.sh    # or cat quickstart.sh to review
+sh quickstart.sh
+```
+
+```powershell
+# repository root
+powershell -NoProfile -ExecutionPolicy Bypass -File .\examples\quickstart.ps1
+# or single-file download into an empty directory
+New-Item -ItemType Directory -Path xmochi-quickstart | Out-Null
+Set-Location xmochi-quickstart
+Invoke-WebRequest -UseBasicParsing -Uri https://raw.githubusercontent.com/Lixiuxiu559/xMochi/main/examples/quickstart.ps1 -OutFile quickstart.ps1
+Get-Content .\quickstart.ps1    # review
+powershell -NoProfile -ExecutionPolicy Bypass -File .\quickstart.ps1
+```
+
+PowerShell 7 can use `pwsh -File .\quickstart.ps1`. These examples are on `main` with this documentation change (not in the `v0.3.0` tag); if they have not been pushed before this documentation is published, the `main` raw links take effect only after merge, and the local repository files can be run before that. See README for example behavior and cleanup.
+
+### Explicit updates and automatic notices
+
+```sh
+xmochi update
+xmochi --json update
+xmochi version
+xmochi --json version
+```
+
+`xmochi update` queries the latest formal Release, compares semantic versions, then downloads the matching asset and `checksums.txt` only from the resolved fixed tag, verifies them, and replaces the currently running executable (the real path after resolving symlinks):
+
+- Current version equals the latest formal release: `result="up_to_date"`, exit 0, no download.
+- Current version is newer: `result="local_newer"`, exit 0, no downgrade.
+- `dev` or another non-semantic version: `incomparable_version`, exit 2, no network request and no file replacement (see [CONTRIBUTING.md](../CONTRIBUTING.md) for injecting a version in source builds).
+- Unsupported platform: `unsupported_platform`; no formal Release: `no_release`; no matching asset: `asset_unavailable`; malformed checksums: `checksum_invalid`; SHA-256 mismatch: `checksum_mismatch`; download failure: `download_failed`; invalid archive: `invalid_asset`; replacement failure: `replace_failed`; metadata failure: `release_fetch_failed`/`invalid_release`. All failures exit 2 and preserve the old installation.
+- Successful update JSON fields: `schema/command/run/status/exit/reasons/currentVersion/latestVersion/result/message`, plus `asset/installedPath/checksum`; Windows backup cleanup failure also adds `warning`.
+- On POSIX, the current executable is backed up and atomically renamed into place, with rollback on verification failure; on Windows, the running old file is renamed to a backup first, rolled back on failure, and if success still cannot remove the old backup, `.xmochi-old-*` is kept with a warning.
+
+Automatic update notice (different from explicit `xmochi update`):
+
+- Only considered in an interactive terminal when the command is `init`/`check`/`baseline`/`sonar`/`version` (without `--json`); `update`, `help`, unknown commands, non-interactive pipes/redirects, non-empty CI environment variables, `dev`/non-semantic versions, and `XMOCHI_NO_UPDATE_CHECK=1` do not query.
+- Queries public Release metadata at most once every 24 hours (short timeout, failures are silent); the cache is `xmochi/update-check.json` under the user cache directory, storing only `checkedAt` and optional `latestVersion` with restricted permissions; no project paths, configuration, or credentials are sent.
+- Only when the latest formal release's semantic version is greater than the current version does it print a one-line notice to stderr suggesting `xmochi update`; it never installs automatically.
+- Disable automatic notices with `XMOCHI_NO_UPDATE_CHECK=1`; for isolated testing, `XMOCHI_UPDATE_API_URL` overrides the Release metadata URL and `XMOCHI_RELEASE_DOWNLOAD_BASE_URL` overrides the fixed-tag download base URL. Defaults are `https://api.github.com/repos/Lixiuxiu559/xMochi/releases/latest` and `https://github.com/Lixiuxiu559/xMochi/releases/download`.
+
+### Uninstall and cleanup
+
+- Binary: remove `xmochi`/`xmochi.exe` from the install directory and any leftover `.xmochi-old-*` on Windows; there is no need to delete the whole install parent directory.
+- State directory (defaults): macOS `~/Library/Application Support/xmochi`; Linux `${XDG_CONFIG_HOME:-~/.config}/xmochi`; Windows `%APPDATA%\xmochi`. It may contain multiple projects' trust/registry/sealed/plans/proposals/sonar/repos and credentials; delete only the target project's entries and do not remove other projects; credential files are owner-only read/write.
+- Cache directory (defaults): macOS `~/Library/Caches/xmochi`; Linux `${XDG_CACHE_HOME:-~/.cache}/xmochi`; Windows `%LOCALAPPDATA%\xmochi`. Contains the automatic update cache and run scratch; remove as needed.
+- Sealed receipt files are read-only (POSIX `0444`, Windows read-only attribute): restore write permission before cleanup (POSIX `chmod -R u+w <dir>`, Windows clear read-only attributes), otherwise plain `rm -rf`/`Remove-Item` leaves residue. The example scripts use an isolated temporary directory and clean up automatically.
+
+## Maintainer one-time setup
+
+### `init`: read-only preview and digest-bound apply
+
+```sh
+xmochi init --project <id>                # read-only preview by default; same as --preview
+xmochi --json init --preview --project <id>
+xmochi --json init --apply <planDigest> --project <id>
+```
+
+- First onboarding must confirm the project ID with `--project ID`; omitting it returns `project_required`, an invalid ID returns `invalid_project`, and trying to change an existing project's identity returns `identity_conflict`.
+- `--preview` and `--apply` are mutually exclusive; `--apply` requires a digest. A digest mismatch returns `plan_mismatch`/exit 2 and writes no file; a matching digest writes/normalizes `.xmochi/project.json` (`applied` reports whether bytes were written; when the written bytes are identical to the existing file, no write occurs and `applied` is `false`).
+- Differences and gaps between preview and apply are reported in `changes[]` and `gaps[]`. `init` only discovers static skeletons and templates, preserves existing entries, custom scopes, manual configuration, and stricter thresholds, runs no project scripts, and writes no formal baseline.
+- **Status semantics**: a preview returning `status:"pass"`/exit 0 only means the plan was generated; it can still contain `gaps[].action:"missing_entry"` (required `argv`/`report` missing) and does not mean the project is ready to check. If required gaps remain, `--apply` returns `status:"incomplete"`/exit 2 even when `applied:true` wrote the file. Complete the entry, `json-v1` report contract, and protected policy, then preview/apply again and check.
+- Other gap actions include `conflict` (ID/root conflict), `unknown_module` (no recognized project manifest), `dependency_unknown`, and `pending_project`; each item's `next` gives the recovery direction.
+- `init` output fields: `schema/command/run/project/status/exit/reasons/planDigest/changes/gaps/applied`.
+
+### Main `.xmochi/project.json` fields
+
+Strict JSON; unknown fields/duplicate keys are rejected; the file is versioned with the project.
+
+| Field | Description |
+| --- | --- |
+| `schema` | Must be `1` |
+| `project` | Project ID (safe path segment, matches a key under `trust.projects`) |
+| `target` | Optional reference commit/ref (default incremental scope uses its common ancestor with `HEAD`; when empty or unresolvable, falls back to `full` with reasons such as `missing_target` in `scope.reason`) |
+| `modules[]` | `{id, root, dependsOn}`; `root` is project-relative; `dependsOn` is a module ID array, with `null` meaning unknown dependencies |
+| `checks[]` | Check definitions, see below |
+| `sonar` | Optional public target `{service, key}`; carries only public selection, never credentials/tokens/identity fields, does not authorize uploads by itself, and cannot override the local binding |
+
+`checks[]` fields: `id`, `module`, `analysis`, `rule`, `version`, `source` (optional rule source path), `required`, `scope`, `requires`, `argv`, `inputs`, `report`, `tests`, `findingExits`, `severity` (`error`/`warning`/`info`), `timeoutSeconds`, plus optional `metrics[]`, `attachments[]`, `remoteRequired`, `projectMetric`.
+
+- `report` currently supports only `"json-v1"`; `argv` must be a non-empty array with a non-empty first element; ordinary checks must have a non-empty `scope`.
+- A `projectMetric: true` independent project-wide gate item must use `scope: []` and must not declare `source`, `inputs`, `requires`, `tests`, attachments, or `findingExits`; it must have exactly one required metric with a unit and threshold. This marker does not represent file coverage and does not authorize uploads by itself.
+- `attachments[]` are `{kind, name}` and declare required tool artifacts (such as coverage reports); `name` is a single safe filename.
+- `metrics[]` are `{name, unit, required, op?, limit?}`; `op` supports only `gte`/`lte`, and `limit` is a canonical decimal string.
+
+Check tools run from the isolated snapshot root and write the `json-v1` report to stdout. Required/optional report fields: `schema:1`, `complete`, `analysis`, `rule`, `version`, `tool`, `environment[]`, `covered[]`, `total`, `findings[]`, optional `tests{executed,skipped,failed}` and `metrics[]`. `total` must equal the length of `findings`; `covered` must not contain duplicates or out-of-scope paths; each `findings[]` entry has at least `path`, `severity`, `basis`, `fix`, and may carry `line`/`column`, `object`/`expression` (or compatible `signature`/`anchor`), `controlPath`/`context`, `syntaxEvidence`, `identityVersion`, and other identity evidence. A tool exit code listed in `findingExits` means a normal finding. Duplicate JSON keys, missing fields, invalid completeness markers, inconsistent test counts, or incomplete scope are never accepted as passing evidence.
+
+### `trust.json`
+
+The trusted policy lives in the protected state directory outside the workspace. Its shape is `{"schema":1,"projects":{...}}`; main fields per project:
+
+| Field | Description |
+| --- | --- |
+| `root` | Absolute project root; must match the actual project root after normalization, not a subdirectory or another worktree |
+| `producer` | Optional producer ID corresponding to `registry/<project>/<producer>.json` |
+| `profile` | Trusted profile name (consistent with registration/profile) |
+| `identityVersion` | Finding stable-identity rule version |
+| `baselinePath` | Optional read-only formal baseline path; the CLI never writes it |
+| `historyCommits` | Optional maintainer-approved array of full lowercase commit OIDs (40/64 hex); used only by `baseline propose`, not required by ordinary `check` |
+| `checks.<id>` | Trusted check entry binding: `argv`, `tool`, `adapter`, `ruleDigest`, optional `executionFiles`, `environment`, `dependencies`, plus stricter `severity`/`required`/`tests`/`timeoutSeconds`/`findingExits`/`attachments`/`metrics` |
+
+- The project configuration's `argv` must exactly match the trusted `argv`; the trusted policy can only tighten requirements, never weaken them.
+- `adapter` is the trusted adapter identifier (currently `json@1` with `report: "json-v1"`); `ruleDigest` is the 64-character lowercase SHA-256 of rule source file bytes; `tool` is the tool identifier.
+- `executionFiles` is the protected execution manifest (keys are project-relative slash paths or absolute paths; values are 64-character lowercase SHA-256 of complete file bytes); it is **required only for `baseline propose`**, not for ordinary `check`. The manifest must cover the actual executable/interpreter/scripts/configuration dependencies and every path operand in `argv`; missing entries, digest drift, unknown roles, or directory operands return `untrusted_command` and stop execution. The manifest and file contents are re-verified before execution, reuse, and saving.
+- The read-only formal baseline (`baselinePath`) normally contains `schema/project/revision/checks[]`; entry identity uses path, object, expression, full control path, `identityVersion`, etc. `check` only reads it and never writes it; candidate files never take effect automatically.
+
+`trust.json` example (replace root with the actual absolute path):
+
+```json
+{
+  "schema": 1,
+  "projects": {
+    "shop": {
+      "root": "/abs/path/to/shop",
+      "producer": "local-runner",
+      "profile": "shop-v1",
+      "identityVersion": "1",
+      "baselinePath": "/abs/path/to/readonly-baseline.json",
+      "historyCommits": ["<40-or-64-lowercase-hex-commit-oid>"],
+      "checks": {
+        "refund": {
+          "argv": ["sh", "tools/refund-check.sh"],
+          "tool": "refund-check@1",
+          "adapter": "json@1",
+          "ruleDigest": "<64-lowercase-hex-sha256-of-rule-source>",
+          "executionFiles": {
+            "tools/refund-check.sh": "<64-lowercase-hex-sha256>"
+          }
+        }
+      }
+    }
+  }
+}
+```
+
+### Producer registration
+
+Path: `<state>/registry/<project>/<producer>.json`; the structure is fixed and every field is required:
+
+```json
+{"schema":1,"project":"shop","producer":"local-runner","generation":1,"enabled":true,"checks":["refund"],"profile":"shop-v1","maxAgeSeconds":3600,"revokedRuns":[]}
+```
+
+- `generation` and `maxAgeSeconds` must be positive integers; `profile` is non-empty; `checks` lists the check IDs this producer may produce; `revokedRuns` lists revoked runs whose receipts cannot be reused.
+- Receipts are sealed under `<state>/sealed/<project>/<producer>/<run>/<check>/` (containing `receipt.json`, `inputs.bin`, report, and artifacts; files are read-only).
+- Receipt verification/reuse depends on registration `enabled`/`profile`/`generation`/`checks`/`maxAgeSeconds`/`revokedRuns`, receipt directory structure, digests, and input binding; any mismatch may return `untrusted_receipt` (do not always treat it as missing registration).
+
+### Protected state directories and permissions
+
+Default locations (system environment variables can override the user config/cache roots):
+
+| Purpose | macOS | Linux | Windows |
+| --- | --- | --- | --- |
+| State | `~/Library/Application Support/xmochi` | `${XDG_CONFIG_HOME:-~/.config}/xmochi` | `%APPDATA%\xmochi` |
+| Cache | `~/Library/Caches/xmochi` | `${XDG_CACHE_HOME:-~/.cache}/xmochi` | `%LOCALAPPDATA%\xmochi` |
+
+State layout: `trust.json`, `registry/<project>/<producer>.json`, `sealed/...`, `plans/<project>/<run>.json`, `proposals/<project>/<id>.json` (and `<id>--<receiptDigest>.json`), `sonar/services.json`, `sonar/bindings/<project>.json`, `sonar/auto/<project>.json`, `sonar/facts/{ops,cred}/<project>/<service>/<key>/status.json` (optional read-only facts), `sonar/credentials/<project>/<service>/<key>.json`, `repos/<project>.json`, `locks/`, and `receipt-staging/`. The cache directory contains `runs/` scratch and `update-check.json` (automatic update cache).
+
+Protection requirements:
+
+- State and cache must be outside the workspace; path components must not be symlinks/reparse points; directories must not be writable by other users.
+- On POSIX, directories are `0700` and files `0600` (credential files owner-only read/write); sealed receipt files are read-only `0444`. Do not `chmod 777` or put state inside the repository.
+- On Windows, reparse points are rejected, protected ACLs are enforced (only the current user/SYSTEM/Administrators may write; credential files also require other principals cannot read), and child process trees are constrained. Do not place state in shared/public-writable directories.
+- One state directory can contain multiple projects; when editing `trust.json` by hand, merge by project ID and do not overwrite other projects. Example scripts operate only inside their own isolated temporary HOME/state roots.
+
+## Daily `check`
+
+```sh
+xmochi check                                  # default incremental
+xmochi check --full
+xmochi check --staged
+xmochi check --base <REV>
+xmochi check --recheck <RUN>
+xmochi check --full --reuse <PATH>
+xmochi --json check --full
+xmochi check --remote-scan --scanner /abs/path/sonar-scanner [--remote-timeout 15m]
+```
+
+| Mode/option | Behavior |
+| --- | --- |
+| Default (incremental) | Uses the unique common ancestor of `target` and `HEAD` and computes net changes and conservative impact across committed/staged/unstaged/untracked layers; falls back to `full` with `scope.reason` for no Git (`no_git`), unborn branch (`unborn`), missing target (`missing_target`), shallow history (`shallow_history`), or multiple common ancestors (`no_unique_base`) |
+| `--full` | Checks all expected objects and test requirements; does not require Git |
+| `--staged` | Reads only Git index-object snapshots (plus HEAD; unborn branches use the empty tree), unaffected by unstaged workspace changes; non-Git returns `git_unavailable` |
+| `--base REV` | Accepts only a single commit as base; resolution failure returns `invalid_base` with a scope object |
+| `--recheck RUN` | Inherits the saved plan scope and pinned references, but still goes through normal authorization and reuse decisions and may return `source="reused"`; it does not guarantee restarting the tool. Missing/untrusted plan, changed trust digest, cross-worktree use, or project mismatch returns `invalid_plan`; missing base object returns `base_unavailable`; input changes during the check return `input_changed` |
+| `--reuse PATH` | A lookup hint within the registered sealed root; does not bypass input/authorization/structure verification |
+| `--remote-scan` | Explicitly authorizes one remote Scanner upload and gate readback; requires explicit trusted binding and service trust; `--scanner` is an absolute path and `--remote-timeout` is positive (default 15 minutes); unbound projects only run local checks |
+| `--json` | Stdout contains exactly one JSON object; parse/usage errors emit only minimal public fields; process exit code matches JSON `exit` |
+
+Range options (`--full`/`--staged`/`--base`/`--recheck`) are mutually exclusive; `--scanner`/`--remote-timeout` require `--remote-scan`.
+
+Exit codes: `0` = `pass`; `1` = `violation`; `2` = `incomplete` (incomplete work, usage/configuration/authorization/cleanup/remote issues). Top-level `check` JSON fields: `schema/command/run/project/status/exit/reasons/scope/snapshot/baseline/remote/remoteRun/items` (usage errors without scope contain only public fields). `scope` has `requested/actual/baseArg/base/target/reason/changes/modules/impact`; `remote` has fixed eight fields `state/service/key/bindingRevision/trustRevision/reasons/observedAt/validUntil`; `remoteRun` has `state/gate/reasons/next/scannerVersion`.
+
+Key `items[]` fields: `id/module/analysis/rule/version/required/tool/environment/expected/covered/input/state/source/receipt/producer/generation/childExit/tests/reason/next/counts/issues/metrics`.
+
+- `state`: `clean`, `findings`, `incomplete`, `not_run`, `not_applicable`.
+- `source`: `executed` (started the trusted tool this run), `reused` (legally reused a sealed receipt, with `receipt`), `none` (not executed; use `reason`/`next`), `sonar` (narrow equivalent remote evidence).
+- `childExit`: tool process exit code; `counts`: `{existing,new,fixed,uncertain}`; `issues[]` contain `class/severity/path/line/column/object/basis/fix`.
+- Overall `pass` may come from reuse; verify real execution via `source="executed"` and `childExit` (see the acceptance table in README).
+- `--recheck RUN` inherits the original plan/scope and pinned references, but still goes through normal authorization and reuse decisions and **may still return `source="reused"`; it does not guarantee restarting the tool**: for example, fixing a violation back to exactly the same bytes as the first clean run and then running `--recheck` or a plain check may return `reused` (a legal reuse of the old receipt, with `receipt`), which does not prove the tool ran this time. To make a post-fix check actually execute, produce new logical input (for example changed content) and run `xmochi --json check ...`, then confirm the target item's `items[].source == "executed"` and `childExit` (`0` or a configured `findingExits` value); do not rely only on overall `pass`/exit `0`. `reused` is legal reuse with a `receipt` reference and is suitable for passing results, but it does not prove new execution.
+
+Sealing, reuse, and read-only semantics:
+
+- Each check copies the input snapshot into a private cache run area; it never runs in place and never brings `.git` into the copy; trusted tools run in an independent process group/tree with bounds on timeout, output, and JSON depth; timeout, cancellation, output limits, descendant leaks, and unconfirmed cleanup are incomplete (`timeout`/`output_limit`/`canceled`/`process_leak`/`cleanup_unconfirmed`).
+- Valid executions atomically publish receipts under the registered root; the same project, environment, and input may be legally reused (`--reuse` is only a hint). Changes to input, HEAD/target/index during a run yield `input_changed` and discard affected conclusions.
+- Historical classification uses rule version and stable identity (path, object, expression, control path, `identityVersion`) to distinguish `new`/`existing`/`fixed`/`uncertain`; missing identity evidence or control context returns `identity_uncertain` rather than guessing. The `baseline` field only reads the configured formal baseline; the CLI never writes a formal baseline.
+- Common incomplete check reasons: `missing_entry` (configuration lacks entry), `missing_tool` (tool unavailable), `untrusted_command` (trust/root/entry/rule digest mismatch), `untrusted_receipt` (registration/receipt verification issue), `config_missing`/`no_checks`/config parse errors, `scope_incomplete`, `zero_tests`, `tests_missing`, `incomplete_report`, `missing_attachment`, `stale_report`, `duplicate_key`, `metric_missing`, `metric_unit_mismatch`, `metric_invalid_limit`, `baseline_unverified`, `remote_required`.
+
+## `baseline propose`
+
+```sh
+xmochi baseline propose --history <REV> --check <ID>
+xmochi --json baseline propose --history <REV> --check <ID>
+```
+
+- Only creates a **local candidate** for human review in private state `proposals/<project>/<id>.json` (evidence-bound versions are saved as `<id>--<receiptDigest>.json`); it does not write a formal baseline, candidates do not take effect, and ordinary `check` is unaffected.
+- `--history` is resolved once and pinned to a full commit object ID; invalid/ambiguous/non-commit/unavailable objects return `invalid_history`. Historical commit snapshots are read only; configuration or code in history is never executed.
+- The maintainer must declare `historyCommits` in the current project in `trust.json` (full lowercase 40/64-hex commit OIDs); an unlisted commit returns `history_unapproved`. This is the maintainer's endorsement of a verified earlier starting point; the CLI never infers it from time or diffs.
+- Positive cases must provide `executionFiles` in the trusted policy for the check; missing/invalid/drifted entries or uncovered argv execution-file paths return `untrusted_command` and stop without starting the tool, reusing evidence, or writing a candidate.
+- Re-collects evidence in an isolated copy through the current trusted entry (full `mode=full`), reusing the same report/metric/identity contracts; missing inputs return `missing_input`, missing required metrics return `metric_missing`, below-threshold returns `threshold_failed`, unprovable stable identity returns `identity_uncertain`, and source/parent drift returns `baseline_changed`.
+- Candidate entries are aggregated by stable identity into one entry with `count`/`locations` (stable order, preserving duplicate positions), old/new partition digests, and workspace `changes[]`; failures return `problems[]` (`{code,module,check,path,next}`, with only redacted relative paths).
+- Limitations: there is no formal baseline publishing, review, or recovery protocol; `check` only reads the configured formal baseline file and never uses a candidate in place of it; sharing across same-repository worktrees is not extended automatically.
+
+## Sonar integration
+
+Command overview:
+
+```sh
+xmochi sonar list
+xmochi sonar status
+xmochi sonar trust <ID> https://<host>[/path]
+xmochi sonar revoke <ID>
+xmochi sonar bind <ID> <PROJECT_KEY>
+xmochi sonar unbind
+xmochi sonar authorize /abs/path/sonar-scanner
+xmochi sonar unauthorize
+xmochi sonar map <CHECK> <SONAR_METRIC_KEY> <UNIT>
+xmochi sonar unmap <CHECK>
+xmochi check --remote-scan --scanner /abs/path/sonar-scanner [--remote-timeout 15m]
+```
+
+### Offline registration and status
+
+- `sonar list` shows locally registered services; `sonar status` computes fixed `remote` status and `auto` info. Registration, binding, revocation, status queries, and mapping themselves do not connect to services, read credentials, probe/scan, or upload.
+- Recommended order: `sonar trust ID ORIGIN` → `sonar bind ID KEY` → `sonar status`. `ORIGIN` must be an HTTPS origin without embedded credentials/query/fragment (an optional path prefix is allowed); changing the address of an existing ID returns `origin_conflict`; after revocation, `revoked=true` and the revision increments.
+- Bindings are unique per project; `bind` rejects sharing the same `(service,key)` across projects (`ambiguous_target`); `unbind` clears the binding and increments the revision; unknown service/project returns `unknown_target`/`config_missing`.
+- `sonar status` may return top-level `pass`/0 while `remote.state="unbound"` or `auto.valid=false` (it only means the status query completed, not a remote pass). `remote` state priority and reasons: `ambiguous` (`ambiguous_target`) → `untrusted` (`trust_revoked`/`trust_missing`, with change reasons when provable) → `changed` (`binding_changed`/`trust_changed`/`identity_changed`) → `unbound` (`unbound`) → `unverified` (`binding_unverified`/`trust_unverified`/`clock_unverified`/`fact_conflict`/`fact_missing`/fact errors) → `unavailable`/`credential_missing`/`credential_invalid` (valid facts) → other unavailable facts. Output times are UTC.
+
+### Credential files
+
+Read only from the protected local path `<state>/sonar/credentials/<project>/<service>/<key>.json`, exactly matching the authoritative bound project/service/target key; no environment-variable search, adjacent identities, or other project/service records are used.
+
+```json
+{"schema":1,"project":"demo","service":"s1","key":"demo-key","identity":"<sonar-login>","scopes":["gate","scan"],"token":"<secret>"}
+```
+
+- Fields are fixed and parsed strictly (unknown/duplicate fields, symlinks/reparse points rejected); `schema` must be `1`; `scopes` must contain both `scan` (upload and run analysis; requires SonarQube project Execute Analysis permission) and `gate` (read tasks/gates; requires Browse permission); `identity` must equal the SonarQube submitter login.
+- POSIX permissions are owner-only read/write (directories `0700`/files `0600`); Windows uses protected ACLs, rejecting ACEs that allow other principals to read, and conservatively rejects when it cannot safely parse. Missing, invalid, wrong-project, or insufficient-permission credentials fail immediately with bounds; no stdin reads, browser launches, or borrowed identities.
+- Tokens never enter `argv`, URLs, terminal/JSON, diagnostics, ordinary logs, plans/receipts/caches, or local check child environments; they are passed only as `SONAR_TOKEN` in the environment of the Scanner child process for that run.
+
+### Explicit scans and automatic upload authorization
+
+**Explicit entry**: `check --remote-scan --scanner ABS [--remote-timeout DURATION]` keeps explicit authorization semantics; unbound projects run only local checks even with `--remote-scan` (`remoteRun.state="unbound"`); checks configured with `remoteRequired` exit 2 without a qualified remote result while preserving local items. `--scanner` must be the absolute path of the official SonarScanner CLI and its version is checked with `--version` before launch; `--remote-timeout` defaults to 15 minutes.
+
+**Automatic upload authorization**: `sonar authorize ABS` requires the current project configuration, trusted project root, a valid binding, and a trusted service (no administrator privileges and no project-configuration change needed). It binds the project root, service/target key, binding/trust revisions, Scanner absolute real path and content SHA-256, and authorization revision in `<state>/sonar/auto/<project>.json`. Afterwards, ordinary `check` and `--recheck` upload automatically at most once only while the authorization is currently valid (record, binding/trust revisions, Scanner path/content, local trust policy, and shared worktree scope all match); when unconfigured, only project configuration/environment variables are present, or target/Scanner mismatch, there are zero credential reads, zero Scanner probes, and zero remote requests/uploads. `sonar unauthorize` increments the revision, disables automatic upload, and clears mappings; explicit `--remote-scan` is not invalidated by revoking automatic authorization. Automatic receipts are bound to the authorization digest, so old automatic receipts cannot be reused for current input after revocation or reauthorization.
+
+**Scan and readback flow**: First perform a credential-free connectivity/routing probe to the trusted HTTPS origin (do not follow 301/302/303/307/308, do not change paths, do not follow logins), then verify the project key on the fixed origin with credentials; then start Scanner with the fixed project key in an independent snapshot/fresh working directory, trusting only `projectKey`/`serverUrl`/`ceTaskId` from this run's report; poll `/api/ce/task` only by that `ceTaskId`, requiring matching task/project/submitter, `SUCCESS`, and an `analysisId`; query `/api/qualitygates/project_status` only by that `analysisId`, never falling back to `latest` or querying the gate by `projectKey` alone. Task failure/cancellation/timeout, mismatched responses, missing `analysisId`, or unknown gate status block and exit 2; a real gate `ERROR` exits 1.
+
+**Authorization and security boundaries**: When local authorization is invalid, bounded failure occurs before reading credentials, starting Scanner, or networking (`untrusted_command` etc.); input snapshot, local authorization, binding/trust/authorization/mappings, and credential reference are re-verified before/after scan, polling, readback, sealing, and final judgment; changes cancel old tasks, do not publish staged receipts, clear old gates, and exit 2. `remoteRun` contains only fixed status enums and safe reason codes, never server diagnostics/identities/tokens. Common remote reasons: `scanner_missing`/`scanner_invalid`/`scanner_version_failed`/`scanner_failed`/`scanner_timeout`/`scanner_report_missing`/`scanner_report_invalid`/`scanner_report_mismatch`, `credential_missing`/`credential_invalid`/`credential_forbidden`/`credential_changed`, `portal_redirect`/`portal_auth_required`/`portal_login_page`, `connection_failed`/`remote_timeout`, `project_unverified`, `task_failed`/`task_canceled`/`task_timeout`, `analysis_missing`/`gate_unknown`, `remote_gate_failed`, `authorization_changed`/`remote_authorization_missing`/`remote_authorization_invalid`/`scanner_changed`/`binding_changed`/`trust_changed`/`trust_revoked`/`untrusted_command`/`input_changed`/`cleanup_unconfirmed`/`process_leak`/`unsupported_coverage_format`, `remote_required`.
+
+**Project Analysis Token limitation**: A Project Analysis Token alone may receive 403 during project preflight (`/api/components/show`); this version does not bypass 403, switch identities, or fall back to lower-permission probes. A project-scoped user token with `Browse` + `Execute Analysis` permissions on the target project is recommended (non-administrator is sufficient). Local `scopes` is a local declaration and does not replace server-side authorization.
+
+### Narrow equivalence mappings and coverage handoff
+
+`sonar map CHECK SONAR_METRIC_KEY UNIT` accepts only an independent project-wide gate single-metric item declared with `projectMetric: true` and `scope: []` (no `source`/`inputs`/`requires`/tests/attachments/`findingExits`, exactly one required metric with unit and threshold); the mapping binds the check semantic digest, local metric name, Sonar metric key, unit, threshold precision, `scope=project`, and authorization revision, and requires an enabled automatic authorization. `sonar unmap CHECK` removes the mapping. Ineligible shape returns `ineligible_check`; mismatched unit/invalid metric key returns `invalid_target`; missing automatic authorization returns `remote_authorization_missing`.
+
+At runtime, Sonar evidence replaces that item only when all of the following hold:
+
+- This is a full project run (`scope.actual="full"` with no incremental or historical baseline), and there is a unique CE task → `analysisId` → quality gate condition for this run (not ignored, no duplicates/ambiguity);
+- That condition's `metricKey`, comparator direction (local `gte` maps to Sonar `LT`; local `lte` maps to `GT`), `errorThreshold`, and exact decimal comparison result for `actualValue` match the condition and gate state;
+- When matched, `source="sonar"`, `metrics[].source="sonar:<metricKey>"`, `expected=[]`, `covered=[]` (never copied into file coverage), zero local tool invocations, and no local receipt.
+
+For any missing condition, mismatch, ignored condition, duplicate/ambiguity, unselected/changed mapping/authorization, or incomparable value, the conservative path applies: execute locally or legally reuse under the existing receipt contract. Checks requiring file coverage, rule semantics, historical baselines, findings, mixed/multi metrics, custom analysis, artifact producers, or dependent artifacts always run locally or legally reuse; they are never skipped because a project-wide gate matched; no general Sonar equivalence is claimed. A real gate `ERROR` exits 1 even if local checks are green; missing required evidence exits 2.
+
+**Same-snapshot coverage artifact handoff**: Local build/test/coverage items with declared attachment `kind` run or legally reuse before the scan; their verified current-run artifact bytes are written to the sibling directory `coverage-handoff/` under the same private run directory (outside the source tree and Scanner working directory, cleaned with the run scratch); only the actual materialized file list from this snapshot and the handoff digest are used, never old workspace files or previous residue. Supported explicit `kind` values:
+
+- Generic XML: `coverage`, `coverage-generic`, `coverage-generic-xml`, `coverage-xml` → `-Dsonar.coverageReportPaths=`
+- JaCoCo XML: `coverage-jacoco`, `coverage-jacoco-xml`, `jacoco`, `jacoco-xml` → `-Dsonar.coverage.jacoco.xmlReportPaths=`
+- JS/TS LCOV: `coverage-lcov`, `lcov`, `coverage-javascript-lcov`, `javascript-lcov`, `coverage-js-lcov`, `js-lcov` → `-Dsonar.javascript.lcov.reportPaths=`
+
+Multiple files of the same format are comma-joined; any other format starting with `coverage`/`jacoco`/`lcov` that is not listed must return `unsupported_coverage_format` and block the upload (zero Scanner/remote requests); never silently pass it as generic XML.
+
+## Same-repository multiple worktrees
+
+```sh
+xmochi repo authorize
+xmochi repo status
+xmochi repo revoke
+```
+
+- Complete local `trust.json` and one local check at the original trusted root first; `.xmochi/project.json` is shared through Git; optional public `sonar: {service, key}` carries only the public target, never credentials, and does not authorize anything by itself.
+- `repo authorize` explicitly grants sharing in a Git repository where the current project configuration exists, writing protected `<state>/repos/<project>.json` bound to the project, original trusted root, normalized real path and real directory identity of the Git common directory (device+inode on Linux/macOS; normalized common-directory identity on Windows), enabled state, and revision. Both current root and trusted root must be Git-registered worktrees of the same repository (verified via Git top-level and bidirectional `.git`/`worktrees/.../gitdir`/`commondir` registration).
+- After authorization, every registered worktree of the same repository containing the same project configuration (including `git worktree add` worktrees created later) can run `check` directly, sharing the trusted check execution boundary and automatic upload authorization (requires explicit `sonar authorize`); each worktree has its own workspace snapshot, index/artifacts, receipts, and plans; receipts are not discovered/reused across worktrees, and `--recheck` across worktrees returns `invalid_plan`. Shared scope does not extend to `baseline propose`, formal baseline, or remote history writes.
+- Not inherited: independent clones (different common-directory identity), copied ordinary directories/non-Git configurations, fake `.git` pointers, or old single-root configurations without `repo authorize`; in a worktree, a public `sonar` target not matching the authoritative binding, changed check command/rule digest, or mismatched trust policy returns `untrusted_command` without running local tools, reading credentials, probing Scanner, or making network requests/uploads.
+- When a repository authorization record exists, automatic upload authorization must bind the current repository's real identity and non-reusable revision; re-running `repo authorize` increments the revision and invalidates old automatic authorization (same for the main root and sibling roots), requiring a fresh `sonar authorize`. `repo revoke` first atomically disables the authoritative record and increments its revision, then revokes the automatic authorization record (clears mappings/increments revision); even if secondary cleanup fails, the authority is disabled and no root can use old automatic uploads (output `authorityRevoked`/`autoRevoked`/`cleanupError` reports the result). The original trusted root's single-root local trust remains valid and can still use explicit `check --remote-scan` if its local authorization is valid.
+- Errors: non-Git/no registered worktree/unavailable returns `repo_unavailable`; current and trusted roots in different repositories return `repo_mismatch`; `repo revoke` without a repo authorization record returns `repo_authorization_missing`; invalid shared target etc. returns `untrusted_command`; top-level `repo status` `pass`/0 only means the query completed, so inspect `authorization.valid`/`currentWorktree.valid`/`auto.valid`.
+
+## Error recovery (additional detail)
+
+In addition to the common table in README, the following lists more reason codes and recovery directions by stage. Prefer `xmochi --json ...` for stable fields. Do not "fix" issues by loosening permissions, forging trust/registry, copying unknown receipts, or disabling verification.
+
+| Stage/reason code | Meaning and recovery |
+| --- | --- |
+| `usage_error` (2) | Wrong arguments/subcommand/mutually exclusive options; fix according to `xmochi help` and the command forms in this guide. |
+| `invalid_project` / `project_required` / `identity_conflict` / `plan_mismatch` / `write_failed` | `init` project ID invalid/missing/attempting to rewrite an existing identity/digest mismatch/write failed; fix and preview/apply again; `plan_mismatch` and conflicts write no file. |
+| `config_missing` / `no_checks` / `invalid_json` / `invalid_value` / `missing_field` / `duplicate_key` / `unsupported_schema` / `unsupported_adapter` | `.xmochi/project.json` or policy/report JSON missing, failing strict parsing, invalid values, or unsupported schema/adapter; fix per `reasons`; the only supported adapter is `json-v1`. |
+| `missing_entry` / `missing_tool` / `untrusted_command` | Project configuration lacks an entry, the tool is not executable, or the protected policy outside the workspace/root/argv/rule digest mismatches. Check `trust.json` in the real state directory (paths in README/above) and the project root; have the maintainer repair/complete it outside the workspace; do not loosen permissions or copy the demo. For shared worktrees, confirm `repo authorize` at the original trusted root. |
+| `untrusted_receipt` / `stale_report` / `baseline_unverified` | Receipt or formal baseline structure/digest/input binding untrusted, stale, or registration mismatch (see `untrusted_receipt` in README). Check consistency of `registry/<project>/<producer>.json` with trust/project configuration, permissions, and path safety; re-run through the current trusted entry to obtain a fresh receipt; do not copy receipts or disable verification. |
+| `timeout` / `output_limit` / `process_leak` / `cleanup_unconfirmed` / `canceled` | Tool timeout, output limit, unreaped descendant processes, unconfirmed run-copy cleanup, or cancellation; fix hangs/descendants and retry; cleanup issues block remote uploads. |
+| `scope_incomplete` / `zero_tests` / `tests_missing` / `incomplete_report` / `missing_attachment` / `metric_missing` / `metric_unit_mismatch` / `metric_invalid_limit` / `threshold_failed` | Coverage/tests/completeness/attachments/metric controls unsatisfied; provide real execution evidence and correct units/thresholds; `threshold_failed` is a blocking violation (exit 1), the others are typically incomplete (exit 2). |
+| `input_changed` / `invalid_plan` / `base_unavailable` / `invalid_base` / `git_unavailable` / `git_error` / `index_invalid` / `index_conflict` | Input or references changed during the check, original plan/base unavailable, staged mode without Git, or Git object/index errors; re-check after inputs stabilize, regenerate the plan when needed; do not reuse old gates. |
+| `invalid_history` / `history_unapproved` / `missing_input` / `identity_uncertain` / `baseline_changed` | `baseline propose` history starting point invalid/unapproved, historical input missing, identity evidence insufficient, or source drift; after maintainer review, complete `historyCommits`/`executionFiles` or fix diagnostics and regenerate the candidate. |
+| `ambiguous_target` / `binding_unverified` / `trust_missing` / `trust_revoked` / `untrusted` / `unverified` / `unavailable` / `credential_missing` / `credential_invalid` / `credential_forbidden` / `credential_changed` | Sonar local binding/trust/fact/credential issues; use `sonar list`/`sonar status` and the order above to repair registration, credential scope/permissions/ACL, or re-register; on 403 switch to a project-scoped user token; do not bypass or borrow identities. |
+| `portal_redirect` / `portal_auth_required` / `portal_login_page` / `connection_failed` / `remote_timeout` / `project_unverified` / `invalid_response` / `sonar_unavailable` | Origin/path prefix is not SonarQube itself, network failure, timeout, project key/credential mismatch, or invalid response; verify trusted origin, routing, and network and explicitly retry; no redirects are followed and no credentials are forwarded. |
+| `scanner_missing` / `scanner_invalid` / `scanner_version_failed` / `scanner_version_unverified` / `scanner_start_failed` / `scanner_failed` / `scanner_timeout` / `scanner_report_missing` / `scanner_report_invalid` / `scanner_report_mismatch` / `scanner_changed` | Scanner path/configuration/version/run/report issues; provide the official SonarScanner CLI absolute path via `--scanner` and a Java environment, verify permissions/output and retry; in-flight changes cancel the run and require a fresh initiation. |
+| `task_failed` / `task_canceled` / `task_timeout` / `analysis_missing` / `gate_unknown` / `remote_gate_failed` / `submission_mismatch` / `submission_unverified` / `task_unverified` | Sonar server task/analysis/gate could not be verified or failed; task failure/unknown gate/timeout exit 2; a real gate `ERROR` exits 1 (`remote_gate_failed`); fix and re-run. |
+| `remote_authorization_missing` / `remote_authorization_invalid` / `authorization_changed` / `binding_changed` / `trust_changed` / `trust_revoked` / `identity_changed` / `unsupported_coverage_format` | Automatic authorization/mapping/binding/trust became invalid during the run, or coverage attachment format unknown; check `sonar status`/`auto.valid`, re-run `sonar authorize`/`sonar map`, or use a supported coverage kind; unknown formats block upload. |
+| `remote_required` | Configuration requires a remote result but this run did not obtain qualified remote evidence; check binding/credentials/Scanner/remote status and retry; do not treat local results as satisfying remote-required checks. |
+| `repo_unavailable` / `repo_mismatch` / `repo_authorization_missing` | Current directory is not a usable registered worktree, not the same repository as the trusted root, or `repo authorize` has not been run; confirm Git registration at the original trusted root and run `repo authorize`; independent clones/copied directories do not inherit. |
+| `incomparable_version` / `unsupported_platform` / `no_release` / `release_fetch_failed` / `invalid_release` / `asset_unavailable` / `download_failed` / `checksum_invalid` / `checksum_mismatch` / `invalid_asset` / `replace_failed` / `update_failed` | Explicit `update` cannot compare versions/unsupported platform/no formal Release/download or checksum failure/replacement failure; the old installation is preserved; check network or use a formal Release build and retry; installer failures also preserve the old installation. |
+
+## Upgrade details
+
+- Installer scripts: re-run `install.sh`/`install.ps1` to upgrade to the latest formal Release; replacement happens only after checksum and archive verification. Failure (download/checksum/archive/permissions/in-use) preserves the existing binary.
+- Explicit update: `xmochi update` replaces the currently running executable path only when the latest formal version is newer and verification passes; it keeps a backup and rolls back on verification failure. On Windows, updating a running self first renames the old file; if success leaves an in-use old backup that cannot be deleted, it returns `warning` and keeps `.xmochi-old-*` for manual deletion after exiting `xmochi`.
+- Automatic notices: interactive mode queries public Release metadata at most once every 24 hours and never auto-installs; disable with `XMOCHI_NO_UPDATE_CHECK=1`. Cache corruption, permission problems, or network failures are silently skipped and do not alter the original command's exit code or stdout.
+- State compatibility: upgrades do not rewrite existing `trust.json`/`registry`/sealed receipts; if old rules or receipt bindings are stale, re-run per error recovery to obtain current evidence.
+
+## Platform native verification boundary
+
+Facts verifiable from the public repository:
+
+- CI (`.github/workflows/ci.yml`) runs `go build ./...`, `go vet ./...`, and `go test ./... -count=1` on `ubuntu-latest`, `macos-26-intel`, and `windows-latest` (15m test timeout on macOS/Windows), checks `install.sh` syntax and `install.ps1` parsing, and cross-builds/verifies six release assets with `scripts/release`.
+- The release workflow (`.github/workflows/release.yml`) builds and verifies the six assets on a formal `vX.Y.Z` tag, then publishes a formal Release with `checksums.txt`; it refuses to modify an existing Release and cleans up the draft on failure.
+- The official installer scripts and [examples/quickstart.sh](../examples/quickstart.sh) / [examples/quickstart.ps1](../examples/quickstart.ps1) passed native testing with the official v0.3.0 release on **macOS arm64, Ubuntu x86_64, and Windows x64 (PowerShell 5.1)**; **PowerShell 7, `darwin/amd64`, `linux/arm64`, `windows/arm64`**, and the real Sonar/Scanner/credentials/update-network paths were not natively verified. This guide does not claim that all platforms were natively verified.
+- Other build targets (`darwin/amd64`, `linux/arm64`, `windows/arm64`) are built and verified for archive/checksum/embedded version by the release flow; this update did not run them natively. Windows behaviors such as read-only backup cleanup, credential ACLs, paths/reparse points, and Job Objects are outside quickstart coverage; check actual Windows output and CI/boundary tests; report issues with minimal redacted information per [CONTRIBUTING.md](../CONTRIBUTING.md).
+
+## Related documents
+
+- [README (English)](../README.en.md) / [README（简体中文）](../README.md)
+- [Contributing](../CONTRIBUTING.md)
+- [Code of Conduct](../CODE_OF_CONDUCT.md)
+- [Security reporting](../SECURITY.md)
+- [Changelog](../CHANGELOG.md)

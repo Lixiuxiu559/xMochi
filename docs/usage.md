@@ -1,0 +1,437 @@
+# xMochi 使用指南
+
+[English](usage.en.md) | [返回 README](../README.md)
+
+本文档面向已经了解首次路径的用户与项目维护者，说明安装与升级、受保护配置、日常检查、基线候选、Sonar 接入、同仓 Worktree、错误恢复和平台边界。首次执行示例见 [README](../README.md) 与 [examples/quickstart.sh](../examples/quickstart.sh) / [examples/quickstart.ps1](../examples/quickstart.ps1)。
+
+## 安装、升级与卸载
+
+### 发布制品与安装脚本
+
+正式 Release 为 macOS、Linux、Windows 的 `amd64`/`arm64` 提供六个制品：
+
+| 平台 | 架构 | 制品文件 |
+| --- | --- | --- |
+| macOS（`darwin`） | `amd64` | `xmochi_darwin_amd64.tar.gz` |
+| macOS（`darwin`） | `arm64` | `xmochi_darwin_arm64.tar.gz` |
+| Linux（`linux`） | `amd64` | `xmochi_linux_amd64.tar.gz` |
+| Linux（`linux`） | `arm64` | `xmochi_linux_arm64.tar.gz` |
+| Windows（`windows`） | `amd64` | `xmochi_windows_amd64.zip` |
+| Windows（`windows`） | `arm64` | `xmochi_windows_arm64.zip` |
+
+同一 Release 还包含 `checksums.txt`（六行 `<sha256>  <asset>`，按文件名排序）。归档只包含单一可执行文件：Unix 为 `xmochi`，Windows 为 `xmochi.exe`。
+
+用户安装的官方入口只有仓库根脚本（不提供包管理器或二进制直下方式）。请先审阅脚本再执行，不要使用 `curl | sh` 或未审阅的远程脚本。可从已发布固定 tag `v0.3.0` 克隆仓库，或只下载单个脚本到空目录：
+
+克隆仓库：
+
+```sh
+git clone https://github.com/Lixiuxiu559/xMochi.git
+cd xMochi
+./install.sh
+```
+
+```powershell
+git clone https://github.com/Lixiuxiu559/xMochi.git
+Set-Location xMochi
+.\install.ps1
+```
+
+无 checkout（单文件下载到空目录；脚本来自固定 tag `v0.3.0`）：
+
+```sh
+mkdir xmochi-install && cd xmochi-install
+curl -fsSLo install.sh https://raw.githubusercontent.com/Lixiuxiu559/xMochi/v0.3.0/install.sh
+less install.sh    # 或 cat install.sh 审阅脚本
+sh install.sh
+```
+
+```powershell
+New-Item -ItemType Directory -Path xmochi-install | Out-Null
+Set-Location xmochi-install
+Invoke-WebRequest -UseBasicParsing -Uri https://raw.githubusercontent.com/Lixiuxiu559/xMochi/v0.3.0/install.ps1 -OutFile install.ps1
+Get-Content .\install.ps1    # 审阅脚本
+.\install.ps1
+```
+
+安装脚本本身不随示例变化；下载后仍需按脚本提示配置 `PATH` 并确认版本。
+
+- `install.sh` 需要 `sh`、`awk`、`mktemp`、`tar`、`curl` 或 `wget`、`sha256sum` 或 `shasum`；支持 macOS/Linux。
+- `install.ps1` 需要 PowerShell 5.1+，支持 Windows；不需要额外工具。
+- 两者都从 `https://github.com/Lixiuxiu559/xMochi/releases/latest/download` 下载匹配制品与 `checksums.txt`，严格校验归档结构、SHA-256 与最终暂存文件，再原子替换目标。
+- 默认安装目录：macOS/Linux 为 `$HOME/.local/bin/xmochi`；Windows 为 `%LOCALAPPDATA%\Programs\xmochi\bin\xmochi.exe`。不需要管理员/root，不修改 `PATH`、shell 配置或注册表；不在 `PATH` 时打印会话级配置命令和永久配置提示。
+- 任一阶段失败都保留旧安装并以非零状态退出；重复运行脚本即可升级/重装。Windows 上若旧文件被运行中的进程占用无法立即删除，会保留 `.xmochi-old-*` 备份并给出 warning，退出 `xmochi` 后可手动删除。
+- 脚本不接受额外参数。
+
+安装相关环境变量：
+
+| 变量 | 作用 |
+| --- | --- |
+| `XMOCHI_INSTALL_DIR` | 覆盖安装目录（POSIX 必须绝对路径、非根目录；Windows 必须绝对盘符/UNC 路径、非设备路径、非盘符根；目标为符号链接/重解析点或目录会被拒绝） |
+| `XMOCHI_RELEASE_BASE_URL` | 覆盖安装脚本的下载基址（默认公开 latest Release 地址；仍执行相同命名、校验与安装流程） |
+
+### 示例脚本获取（位于 main，不在 v0.3.0 标签内）
+
+`examples/quickstart.sh` 与 `examples/quickstart.ps1` 是随本文件变更位于 `main` 的新示例，**不在 `v0.3.0` 标签内**；示例链接与下载只指向仓库当前 `main` 路径，运行前需先安装 `xmochi`。仓库内运行与无 checkout 单文件下载（保存到空目录，先审阅再运行）：
+
+```sh
+# 仓库根目录
+sh examples/quickstart.sh
+# 或单文件下载到空目录
+mkdir xmochi-quickstart && cd xmochi-quickstart
+curl -fsSLo quickstart.sh https://raw.githubusercontent.com/Lixiuxiu559/xMochi/main/examples/quickstart.sh
+less quickstart.sh    # 或 cat quickstart.sh 审阅
+sh quickstart.sh
+```
+
+```powershell
+# 仓库根目录
+powershell -NoProfile -ExecutionPolicy Bypass -File .\examples\quickstart.ps1
+# 或单文件下载到空目录
+New-Item -ItemType Directory -Path xmochi-quickstart | Out-Null
+Set-Location xmochi-quickstart
+Invoke-WebRequest -UseBasicParsing -Uri https://raw.githubusercontent.com/Lixiuxiu559/xMochi/main/examples/quickstart.ps1 -OutFile quickstart.ps1
+Get-Content .\quickstart.ps1    # 审阅
+powershell -NoProfile -ExecutionPolicy Bypass -File .\quickstart.ps1
+```
+
+PowerShell 7 可用 `pwsh -File .\quickstart.ps1`。该示例随本文件变更位于 `main`（不在 `v0.3.0` 标签内）；若文档发布前尚未推送，`main` raw 链接需等合并后才生效，合并前可运行本仓库中的本地文件。示例行为与清理见 README。
+
+### 显式更新与自动提示
+
+```sh
+xmochi update
+xmochi --json update
+xmochi version
+xmochi --json version
+```
+
+`xmochi update` 主动查询最新正式 Release，比较语义版本后只从已解析的固定 tag 下载对应制品与 `checksums.txt`，校验并替换当前实际运行的可执行文件（解析符号链接后的真实路径）：
+
+- 当前版本等于最新正式版：`result="up_to_date"`，退出 0，不下载。
+- 当前版本更高：`result="local_newer"`，退出 0，不降级。
+- `dev` 或其他非语义版本：`incomparable_version`，退出 2，不发起网络请求也不替换文件（源码构建注入版本的方法见 [CONTRIBUTING.md](../CONTRIBUTING.md)）。
+- 不支持平台：`unsupported_platform`；无正式 Release：`no_release`；无匹配资产：`asset_unavailable`；校验和格式错误：`checksum_invalid`；SHA-256 不匹配：`checksum_mismatch`；下载失败：`download_failed`；归档无效：`invalid_asset`；替换失败：`replace_failed`；元数据失败：`release_fetch_failed`/`invalid_release`。上述失败均退出 2 并保留旧安装。
+- 更新成功 JSON 字段：`schema/command/run/status/exit/reasons/currentVersion/latestVersion/result/message`，并带 `asset/installedPath/checksum`；Windows 备份清理失败时带 `warning`。
+- POSIX 替换前备份并原子改名，校验失败回滚；Windows 先把运行中的旧文件改名备份，失败回滚，成功但旧备份无法删除时保留 `.xmochi-old-*` 并提示。
+
+自动更新提示（不同于显式 `xmochi update`）：
+
+- 仅在交互终端、且命令为 `init`/`check`/`baseline`/`sonar`/`version`（不带 `--json`）时考虑；`update`、`help`、未知命令、非交互管道/重定向、CI 环境变量非空、`dev`/非语义版本、`XMOCHI_NO_UPDATE_CHECK=1` 均不查询。
+- 每 24 小时最多查询一次公开 Release 元数据（短超时、失败静默）；缓存位于用户缓存目录的 `xmochi/update-check.json`，只保存 `checkedAt` 与可选 `latestVersion`，权限受限；不发送项目路径、配置或凭据。
+- 只有最新正式版语义版本高于当前版本时向 stderr 打印一行提醒并建议运行 `xmochi update`；不自动安装。
+- 可用 `XMOCHI_NO_UPDATE_CHECK=1` 关闭自动提示；测试/隔离环境可用 `XMOCHI_UPDATE_API_URL` 覆盖 Release 元数据地址、`XMOCHI_RELEASE_DOWNLOAD_BASE_URL` 覆盖固定 tag 下载基址。默认地址分别为 `https://api.github.com/repos/Lixiuxiu559/xMochi/releases/latest` 与 `https://github.com/Lixiuxiu559/xMochi/releases/download`。
+
+### 卸载与清理
+
+- 二进制：删除安装目录内的 `xmochi`/`xmochi.exe`，以及 Windows 可能残留的 `.xmochi-old-*`；不需要删除整个安装父目录。
+- 状态目录（默认）：macOS `~/Library/Application Support/xmochi`；Linux `${XDG_CONFIG_HOME:-~/.config}/xmochi`；Windows `%APPDATA%\xmochi`。其中可能有多个项目的 trust/registry/sealed/plans/proposals/sonar/repos 与凭据，只删除目标项目对应条目，不要误删其他项目；凭据文件仅属主可读写。
+- 缓存目录（默认）：macOS `~/Library/Caches/xmochi`；Linux `${XDG_CACHE_HOME:-~/.cache}/xmochi`；Windows `%LOCALAPPDATA%\xmochi`。包含自动更新提示缓存与运行临时目录，可按需清理。
+- 封存回执文件为只读（POSIX 0444，Windows 只读属性）：清理前先恢复写权限（POSIX `chmod -R u+w <dir>`，Windows 清除只读属性），否则普通 `rm -rf`/`Remove-Item` 会留下残留。演示脚本使用独立临时目录并自动清理。
+
+## 维护者一次设置
+
+### `init`：只读预览与摘要绑定应用
+
+```sh
+xmochi init --project <id>                # 默认只读预览，等同 --preview
+xmochi --json init --preview --project <id>
+xmochi --json init --apply <planDigest> --project <id>
+```
+
+- 首次接入必须用 `--project ID` 确认项目标识；未提供时返回 `project_required`，非法 ID 返回 `invalid_project`，尝试改变已有项目身份返回 `identity_conflict`。
+- `--preview` 与 `--apply` 互斥；`--apply` 必须带摘要。摘要不匹配返回 `plan_mismatch`/退出 2 且不写文件；摘要匹配才写入/规范化 `.xmochi/project.json`（写入进度由 `applied` 表示；若规范化后的字节与现有文件一致则不写入并报告 `applied:false`，格式规范化导致字节变化时会写入并报告 `applied:true`）。
+- 预览与应用的差异/缺口通过 `changes[]` 与 `gaps[]` 报告。`init` 只发现静态骨架与模板，保留既有入口、自定义范围、手工配置和更严阈值，不执行项目脚本、不写正式基线。
+- **状态语义**：预览返回 `status:"pass"`/退出 0 只表示计划生成成功；它可能同时包含 `gaps[].action:"missing_entry"`（必需 `argv`/`report` 缺失），并不代表项目可以检查。`--apply` 若仍有必需缺口，会返回 `status:"incomplete"`/退出 2，即使 `applied:true` 已写入文件。补齐入口、`json-v1` 报告契约和受保护策略后重新预览/应用并检查。
+- 其他缺口动作可见 `conflict`（ID/根路径冲突）、`unknown_module`（未发现可识别项目清单）、`dependency_unknown`、`pending_project` 等；修复方向在每项的 `next` 中。
+- `init` 输出字段：`schema/command/run/project/status/exit/reasons/planDigest/changes/gaps/applied`。
+
+### `.xmochi/project.json` 主要字段
+
+严格 JSON，拒绝未知字段/重复键；配置随项目版本管理。
+
+| 字段 | 说明 |
+| --- | --- |
+| `schema` | 必须为 `1` |
+| `project` | 项目 ID（安全路径段，与 `trust.projects` 键一致） |
+| `target` | 可选参考提交/引用（默认增量范围与 `HEAD` 的共同祖先；为空或不可解析时回退 `full` 并在 `scope.reason` 报告 `missing_target` 等原因） |
+| `modules[]` | `{id, root, dependsOn}`；`root` 为项目相对路径；`dependsOn` 为模块 ID 数组，`null` 表示依赖未知 |
+| `checks[]` | 检查项，见下 |
+| `sonar` | 可选公开目标 `{service, key}`；只携带公开选择，不含凭据/令牌/身份字段，本身不授权上传，也不能覆盖本机绑定 |
+
+`checks[]` 字段：`id`、`module`、`analysis`、`rule`、`version`、`source`（可选规则源路径）、`required`、`scope`、`requires`、`argv`、`inputs`、`report`、`tests`、`findingExits`、`severity`（`error`/`warning`/`info`）、`timeoutSeconds`，以及可选 `metrics[]`、`attachments[]`、`remoteRequired`、`projectMetric`。
+
+- `report` 目前只支持 `"json-v1"`；`argv` 必须为非空数组且首元素非空；普通检查的 `scope` 必须非空。
+- `projectMetric: true` 的独立项目整体门禁分项必须使用 `scope: []`，且不得有 `source`、`inputs`、`requires`、`tests`、附件、`findingExits`；必须恰有一个必填、带单位和阈值的指标。该标记不表示文件覆盖，也不自行授权上传。
+- `attachments[]` 为 `{kind, name}`，用于要求工具产物（如覆盖率报告）；`name` 为单段安全文件名。
+- `metrics[]` 为 `{name, unit, required, op?, limit?}`；`op` 仅支持 `gte`/`lte`，`limit` 为规范十进制字符串。
+
+检查工具从隔离快照根目录运行，把 `json-v1` 报告写到标准输出。报告必需/可选字段：`schema:1`、`complete`、`analysis`、`rule`、`version`、`tool`、`environment[]`、`covered[]`、`total`、`findings[]`，可选 `tests{executed,skipped,failed}`、`metrics[]`。`total` 必须等于 `findings` 长度；`covered` 不能有重复/越界路径；`findings[]` 至少包含 `path`、`severity`、`basis`、`fix`，可带 `line`/`column`、`object`/`expression`（或兼容 `signature`/`anchor`）、`controlPath`/`context`、`syntaxEvidence`、`identityVersion` 等身份证据；工具退出码落在 `findingExits` 中表示正常发现了问题。任何重复 JSON 键、缺失字段、无效完成标记、测试计数不一致或范围不完整都不会被当作通过证据。
+
+### `trust.json`
+
+受信策略位于工作区外的受保护状态目录。结构为 `{"schema":1,"projects":{...}}`；每个项目主要字段：
+
+| 字段 | 说明 |
+| --- | --- |
+| `root` | 项目根绝对路径；必须与实际运行的项目根规范化后一致，不能是子目录或另一个 Worktree |
+| `producer` | 可选生产者 ID；与 `registry/<project>/<producer>.json` 对应 |
+| `profile` | 受信配置文件名（与登记/profile 一致） |
+| `identityVersion` | 问题稳定身份规则版本 |
+| `baselinePath` | 可选只读正式基线路径；CLI 从不写入 |
+| `historyCommits` | 可选维护者背书的完整小写提交 OID 数组（40/64 位十六进制），仅 `baseline propose` 使用；普通 `check` 不依赖 |
+| `checks.<id>` | 受信检查入口绑定：`argv`、`tool`、`adapter`、`ruleDigest`、可选 `executionFiles`、`environment`、`dependencies` 以及更严的 `severity`/`required`/`tests`/`timeoutSeconds`/`findingExits`/`attachments`/`metrics` |
+
+- 项目配置中的 `argv` 必须与受信 `argv` 完全一致；受信策略只能加严要求，不能削弱。
+- `adapter` 为受信适配器标识（当前为 `json@1` 配合 `report: "json-v1"`）；`ruleDigest` 为规则源文件字节的 64 位小写 SHA-256；`tool` 为工具标识。
+- `executionFiles` 是受保护执行清单（键为项目相对斜杠路径或绝对路径，值为完整文件字节的 64 位小写 SHA-256）；**只对 `baseline propose` 必需**，普通 `check` 不要求。清单必须覆盖实际可执行文件/解释器/脚本/配置依赖及 `argv` 中所有路径操作数；缺失、漂移、角色不明、目录操作数等会返回 `untrusted_command` 并停止执行。执行前、复用和保存前都会复核清单与文件内容。
+- 只读正式基线（`baselinePath`）通常包含 `schema/project/revision/checks[]`，条目身份由路径、对象、表达式、完整控制路径、`identityVersion` 等组成；`check` 只读它，从不写入，候选文件不会自动生效。
+
+`trust.json` 示例（根路径需替换为实际绝对路径）：
+
+```json
+{
+  "schema": 1,
+  "projects": {
+    "shop": {
+      "root": "/abs/path/to/shop",
+      "producer": "local-runner",
+      "profile": "shop-v1",
+      "identityVersion": "1",
+      "baselinePath": "/abs/path/to/readonly-baseline.json",
+      "historyCommits": ["<40-or-64-lowercase-hex-commit-oid>"],
+      "checks": {
+        "refund": {
+          "argv": ["sh", "tools/refund-check.sh"],
+          "tool": "refund-check@1",
+          "adapter": "json@1",
+          "ruleDigest": "<64-lowercase-hex-sha256-of-rule-source>",
+          "executionFiles": {
+            "tools/refund-check.sh": "<64-lowercase-hex-sha256>"
+          }
+        }
+      }
+    }
+  }
+}
+```
+
+### 生产者登记
+
+路径为 `<state>/registry/<project>/<producer>.json`，结构固定，所有字段必须存在：
+
+```json
+{"schema":1,"project":"shop","producer":"local-runner","generation":1,"enabled":true,"checks":["refund"],"profile":"shop-v1","maxAgeSeconds":3600,"revokedRuns":[]}
+```
+
+- `generation` 与 `maxAgeSeconds` 必须为正整数；`profile` 非空；`checks` 列出允许该生产者产出的检查 ID；`revokedRuns` 列出撤销的 run，撤销后对应回执不可复用。
+- 回执封存在 `<state>/sealed/<project>/<producer>/<run>/<check>/`（包含 `receipt.json`、`inputs.bin`、报告与附件，文件只读）。
+- 回执验证/复用同时依赖登记的 `enabled`/`profile`/`generation`/`checks`/`maxAgeSeconds`/`revokedRuns` 与回执目录结构、摘要和输入绑定；任一项不匹配都可能返回 `untrusted_receipt`（不要一律当作缺登记）。
+
+### 受保护状态目录与权限
+
+默认位置（可用系统环境变量覆盖用户配置/缓存根目录）：
+
+| 用途 | macOS | Linux | Windows |
+| --- | --- | --- | --- |
+| 状态 | `~/Library/Application Support/xmochi` | `${XDG_CONFIG_HOME:-~/.config}/xmochi` | `%APPDATA%\xmochi` |
+| 缓存 | `~/Library/Caches/xmochi` | `${XDG_CACHE_HOME:-~/.cache}/xmochi` | `%LOCALAPPDATA%\xmochi` |
+
+状态目录内布局：`trust.json`、`registry/<project>/<producer>.json`、`sealed/...`、`plans/<project>/<run>.json`、`proposals/<project>/<id>.json`（及 `<id>--<receiptDigest>.json`）、`sonar/services.json`、`sonar/bindings/<project>.json`、`sonar/auto/<project>.json`、`sonar/facts/{ops,cred}/<project>/<service>/<key>/status.json`（可选只读事实）、`sonar/credentials/<project>/<service>/<key>.json`、`repos/<project>.json`、`locks/`、`receipt-staging/`。缓存目录包含 `runs/` 临时运行区与 `update-check.json`（自动更新缓存）。
+
+保护要求：
+
+- 状态与缓存必须位于工作区之外，路径及组件不得是符号链接/重解析点，必须是目录且不能被其他用户写入。
+- POSIX 上目录权限为 `0700`、普通文件 `0600`（凭据文件仅属主可读写）；封存回执文件为只读 `0444`。不要用 `chmod 777` 或把状态放到仓库内。
+- Windows 上拒绝重解析点，使用受保护 ACL（仅当前用户/系统/管理员可写；凭据文件还要求其他主体不可读），并限制子进程树。不要把状态目录放到共享/公共可写目录。
+- 同一状态目录可包含多个项目；手工修改 `trust.json` 时按项目 ID 合并，不要覆盖其他项目。演示脚本只在自己创建的隔离临时 HOME/状态根内操作。
+
+## 日常 `check`
+
+```sh
+xmochi check                                  # 默认增量
+xmochi check --full
+xmochi check --staged
+xmochi check --base <REV>
+xmochi check --recheck <RUN>
+xmochi check --full --reuse <PATH>
+xmochi --json check --full
+xmochi check --remote-scan --scanner /abs/path/sonar-scanner [--remote-timeout 15m]
+```
+
+| 模式/选项 | 行为 |
+| --- | --- |
+| 默认（增量） | 取 `target` 与 `HEAD` 唯一共同祖先，按提交/暂存/未暂存/未跟踪四层计算净差与保守影响；无 Git（`no_git`）、未出生分支（`unborn`）、缺目标（`missing_target`）、浅历史（`shallow_history`）或多共同祖先（`no_unique_base`）时回退 `full` 并在 `scope.reason` 报告 |
+| `--full` | 检查全部应检对象与测试要求；不要求 Git |
+| `--staged` | 只读取 Git 索引对象快照（与 HEAD，未出生分支按空树），不受未暂存工作区修改影响；非 Git 返回 `git_unavailable` |
+| `--base REV` | 只接受单个提交为起点；解析失败返回 `invalid_base` 与范围对象 |
+| `--recheck RUN` | 继承保存的原计划范围与固定引用，但仍走正常授权与复用判断，可能返回 `source="reused"`，不保证重新启动工具；原计划缺失/不可信、信任摘要变化、跨 Worktree 或当前项目不匹配返回 `invalid_plan`；原基点对象丢失返回 `base_unavailable`；输入在检查期间变化返回 `input_changed` |
+| `--reuse PATH` | 受信封存目录内的复用查找线索，不绕过输入/授权/结构验证 |
+| `--remote-scan` | 显式授权一次远端 Scanner 上传与门禁回读；需要显式受信绑定与服务信任；`--scanner` 为绝对路径，`--remote-timeout` 为正时长（默认 15 分钟）；未绑定项目仅做本地检查 |
+| `--json` | 标准输出只有一个 JSON 对象；解析/用法错误也输出最小公共字段，退出码与 JSON `exit` 一致 |
+
+范围选项（`--full`/`--staged`/`--base`/`--recheck`）互斥；`--scanner`/`--remote-timeout` 必须与 `--remote-scan` 同用。
+
+退出码：`0` = `pass`；`1` = `violation`；`2` = `incomplete`（未完成、用法/配置/授权/清理/远端问题）。`check` JSON 顶层字段：`schema/command/run/project/status/exit/reasons/scope/snapshot/baseline/remote/remoteRun/items`（无 scope 的用法错误只有公共字段）。`scope` 包含 `requested/actual/baseArg/base/target/reason/changes/modules/impact`；`remote` 固定八字段 `state/service/key/bindingRevision/trustRevision/reasons/observedAt/validUntil`；`remoteRun` 包含 `state/gate/reasons/next/scannerVersion`。
+
+条目 `items[]` 关键字段：`id/module/analysis/rule/version/required/tool/environment/expected/covered/input/state/source/receipt/producer/generation/childExit/tests/reason/next/counts/issues/metrics`。
+
+- `state`：`clean`、`findings`、`incomplete`、`not_run`、`not_applicable`。
+- `source`：`executed`（本次启动受信工具）、`reused`（合法复用已封存回执，带 `receipt`）、`none`（未执行，配合 `reason`/`next`）、`sonar`（窄等价远端证据替代）。
+- `childExit`：工具进程退出码；`counts`：`{existing,new,fixed,uncertain}`；`issues[]` 含 `class/severity/path/line/column/object/basis/fix`。
+- 整体 `pass` 可能来自复用；验收实际执行请看 `source="executed"` 与 `childExit`（见 README 验收表）。
+- `--recheck RUN` 继承原计划/范围与固定引用，但仍走正常授权与复用判断，**仍可能返回 `source="reused"`，不保证重新启动工具**：例如把违规修复后恰好恢复为最初干净的完全相同字节，再执行 `--recheck` 或普通检查都可能得到 `reused`（合法复用旧回执，带 `receipt`），不能据此声称本次执行过工具。要让修复后的检查真正执行，需产生新的逻辑输入（例如内容有变化）并运行 `xmochi --json check ...`，确认目标条目的 `items[].source == "executed"` 以及 `childExit`（`0` 或配置的 `findingExits` 值）；不要只看整体 `pass`/退出 `0`。`reused` 是合法复用、有 `receipt` 引用，适合结果通过但不证明本次新执行。
+
+封存、复用与只读语义：
+
+- 每次检查把输入快照复制到私有缓存运行区，不原地运行，不把 `.git` 带入副本；受信工具在独立进程组/进程树中运行，受限超时、输出上限与 JSON 深度；超时、取消、输出超限、后代泄漏、清理未确认均按未完成处理（`timeout`/`output_limit`/`canceled`/`process_leak`/`cleanup_unconfirmed`）。
+- 有效执行在登记根下原子发布回执；同项目、同受控环境、同输入可合法复用（`--reuse` 只是线索）。输入、HEAD/目标/索引等在运行中变化会产生 `input_changed` 并丢弃受影响结论。
+- 历史归属按规则版本、稳定身份（路径、对象、表达式、控制路径、`identityVersion`）区分 `new`/`existing`/`fixed`/`uncertain`；缺失身份证据或控制上下文时返回 `identity_uncertain` 而非猜测。`baseline` 字段只读配置的正式基线，CLI 从不写正式基线。
+- 常见检查未完成原因：`missing_entry`（配置缺入口）、`missing_tool`（工具不可用）、`untrusted_command`（trust/根/入口/规则摘要不匹配）、`untrusted_receipt`（登记/回执验证问题）、`config_missing`/`no_checks`/配置解析错误、`scope_incomplete`、`zero_tests`、`tests_missing`、`incomplete_report`、`missing_attachment`、`stale_report`、`duplicate_key`、`metric_missing`、`metric_unit_mismatch`、`metric_invalid_limit`、`baseline_unverified`、`remote_required`。
+
+## `baseline propose`
+
+```sh
+xmochi baseline propose --history <REV> --check <ID>
+xmochi --json baseline propose --history <REV> --check <ID>
+```
+
+- 只生成供人工审核的**本机候选**，写入私有状态目录 `proposals/<project>/<id>.json`（证据绑定版本另存为 `<id>--<receiptDigest>.json`）；不写正式基线，候选不生效、不影响普通 `check`。
+- `--history` 解析一次并固定到完整提交对象 ID；非法/歧义/非提交/对象不可用返回 `invalid_history`。只读使用历史提交文件快照，不执行历史提交中的配置或代码。
+- 必须在 `trust.json` 当前项目中由维护者声明 `historyCommits`（完整小写 40/64 位十六进制提交 OID）；合法提交未列入返回 `history_unapproved`。这是维护者对“已核实早于改动的允许起点”的背书，CLI 不按时间或差异推断。
+- 正例必须在对应检查的受信策略中提供 `executionFiles`；缺失/非法/漂移/未覆盖 argv 执行文件路径返回 `untrusted_command` 并停止，不启动工具、不复用、不写候选。
+- 在隔离副本中按当前受信入口重新取证（完整范围 `mode=full`），复用相同报告/指标/身份契约；缺输入返回 `missing_input`，缺必需指标返回 `metric_missing`，低于门槛返回 `threshold_failed`，无法证明稳定身份返回 `identity_uncertain`，来源/父基线在途变化返回 `baseline_changed`。
+- 候选条目按稳定身份聚合为一个条目，包含 `count`/`locations`（稳定排序并保留重复位置）与旧/新分区摘要、与当前工作区的差异 `changes[]`；失败时返回 `problems[]`（`{code,module,check,path,next}`，仅脱敏相对路径）。
+- 限制：没有正式基线发布、审核或恢复流程；`check` 只读配置的正式基线文件，不读取候选替代正式基线；不自动扩大同仓 Worktree 共享范围。
+
+## Sonar 接入
+
+命令总览：
+
+```sh
+xmochi sonar list
+xmochi sonar status
+xmochi sonar trust <ID> https://<host>[/path]
+xmochi sonar revoke <ID>
+xmochi sonar bind <ID> <PROJECT_KEY>
+xmochi sonar unbind
+xmochi sonar authorize /abs/path/sonar-scanner
+xmochi sonar unauthorize
+xmochi sonar map <CHECK> <SONAR_METRIC_KEY> <UNIT>
+xmochi sonar unmap <CHECK>
+xmochi check --remote-scan --scanner /abs/path/sonar-scanner [--remote-timeout 15m]
+```
+
+### 离线登记与状态
+
+- `sonar list` 展示本机登记服务；`sonar status` 计算 `remote` 固定状态与 `auto` 信息。登记、绑定、撤信、查询与映射本身不连接服务、不读取凭据、不探测/扫描/上传。
+- 推荐顺序：`sonar trust ID ORIGIN` → `sonar bind ID KEY` → `sonar status`。`ORIGIN` 必须是不含内嵌凭据/查询/片段的 HTTPS 来源（可带路径前缀）；同一 ID 换地址返回 `origin_conflict`；撤销后 `revoked=true` 且修订递增。
+- 绑定按项目唯一；`bind` 拒绝跨项目复用同一 `(service,key)`（`ambiguous_target`）；`unbind` 清除绑定并递增修订；未知服务/项目返回 `unknown_target`/`config_missing`。
+- `sonar status` 顶层可返回 `pass`/0 即使 `remote.state="unbound"` 或 `auto.valid=false`（它只表示状态查询完成，不是远端通过）。`remote` 状态优先级与原因：`ambiguous`（`ambiguous_target`）→ `untrusted`（`trust_revoked`/`trust_missing`，可附变更原因）→ `changed`（`binding_changed`/`trust_changed`/`identity_changed`）→ `unbound`（`unbound`）→ `unverified`（`binding_unverified`/`trust_unverified`/`clock_unverified`/`fact_conflict`/`fact_missing`/事实错误）→ `unavailable`/`credential_missing`/`credential_invalid`（有效事实）→ 其他事实不可用。状态输出时间为 UTC。
+
+### 凭据文件
+
+仅从受保护本机路径 `<state>/sonar/credentials/<project>/<service>/<key>.json` 读取，与权威绑定项目/服务/目标键完全一致；不搜索环境变量、相邻身份或其他项目/服务记录。
+
+```json
+{"schema":1,"project":"demo","service":"s1","key":"demo-key","identity":"<sonar-login>","scopes":["gate","scan"],"token":"<secret>"}
+```
+
+- 字段固定且严格解析（拒绝未知/重复字段、符号链接/重解析点）；`schema` 必须为 `1`；`scopes` 必须同时包含 `scan`（上传并执行分析，需要 SonarQube 项目 Execute Analysis 权限）与 `gate`（读取任务/门禁，需要 Browse 权限）；`identity` 必须与 SonarQube 返回的提交者登录名一致。
+- POSIX 权限仅属主可读写（目录 `0700`/文件 `0600`）；Windows 使用受保护 ACL，拒绝其他主体可读的 ACE，无法安全解析时保守拒绝。缺失、失效、错项目、权限不足均立即有界失败，不读取 stdin、不弹浏览器、不借用其他身份。
+- 令牌不进入 `argv`、URL、终端/JSON、诊断、普通日志、计划/回执/缓存或本地检查子进程环境；仅在本次独立 Scanner 子进程环境中以 `SONAR_TOKEN` 传递。
+
+### 显式扫描与自动上传授权
+
+**显式入口**：`check --remote-scan --scanner ABS [--remote-timeout DURATION]` 保留显式授权语义；未绑定项目即使带 `--remote-scan` 也只做本地检查（`remoteRun.state="unbound"`）；配置 `remoteRequired` 的检查缺少合格远端结果时退出 2 并保留本地分项。`--scanner` 必须是官方 SonarScanner CLI 的绝对路径，启动前用 `--version` 核对版本；`--remote-timeout` 默认 15 分钟。
+
+**自动上传授权**：`sonar authorize ABS` 要求当前项目配置、受信项目根、有效绑定与受信服务（不需要管理员权限，也不需要修改项目配置）；它把项目根、服务/目标键、绑定/信任修订、Scanner 绝对真实路径与内容 SHA-256、授权修订号绑定到 `<state>/sonar/auto/<project>.json`。之后普通 `check` 与 `--recheck` 只在授权当前有效（记录、绑定/信任修订、Scanner 路径/内容、本地 trust 策略与共享 Worktree 范围均匹配）时自动上传至多一次；未配置、仅项目配置/环境变量、目标或 Scanner 不匹配时零凭据读取、零 Scanner 探测、零远端请求/上传。`sonar unauthorize` 递增修订、关闭自动上传并清空映射；显式 `--remote-scan` 不因撤销自动授权而失效。自动回执与授权摘要绑定，撤销或重新授权后旧自动回执不可按当前输入复用。
+
+**扫描与回读流程**：先对受信 HTTPS 来源做无凭据连接/路由探测（不跟随 301/302/303/307/308，不改路径，不跟随登录），再携带凭据核验固定来源上的项目键；随后以固定项目键与独立快照/全新工作目录启动 Scanner，只采信本次回执中的 `projectKey`/`serverUrl`/`ceTaskId`；只按该 `ceTaskId` 轮询 `/api/ce/task`，要求任务/项目/提交者匹配且 `SUCCESS` 并给出 `analysisId`；只按该 `analysisId` 请求 `/api/qualitygates/project_status`，禁止回退 `latest` 或仅凭 `projectKey` 查询。任务失败/取消/超时、响应不归属、缺少 `analysisId`、未知门禁均阻断并退出 2；真实门禁 `ERROR` 退出 1。
+
+**授权与安全边界**：本地授权无效时在读取凭据、启动 Scanner 或联网前按 `untrusted_command` 等语义有界失败；扫描/轮询/回读/封存/裁决前后复核输入快照、本地授权、绑定/信任/授权/映射与凭据引用，变化时取消旧任务、不发布暂存回执、清空旧门禁并退出 2。`remoteRun` 只包含固定状态枚举与安全原因码，不回显服务端诊断/身份/令牌。常见远端原因：`scanner_missing`/`scanner_invalid`/`scanner_version_failed`/`scanner_failed`/`scanner_timeout`/`scanner_report_missing`/`scanner_report_invalid`/`scanner_report_mismatch`、`credential_missing`/`credential_invalid`/`credential_forbidden`/`credential_changed`、`portal_redirect`/`portal_auth_required`/`portal_login_page`、`connection_failed`/`remote_timeout`、`project_unverified`、`task_failed`/`task_canceled`/`task_timeout`、`analysis_missing`/`gate_unknown`、`remote_gate_failed`、`authorization_changed`/`remote_authorization_missing`/`remote_authorization_invalid`/`scanner_changed`/`binding_changed`/`trust_changed`/`trust_revoked`/`untrusted_command`/`input_changed`/`cleanup_unconfirmed`/`process_leak`/`unsupported_coverage_format`、`remote_required`。
+
+**Project Analysis Token 限制**：仅项目分析令牌可能在项目预检（`/api/components/show`）返回 403；首版不绕过 403、不改用其他身份或降级探测。推荐使用在目标项目具备 `Browse` + `Execute Analysis` 权限的项目限定用户令牌（非管理员即可）。凭据中的 `scopes` 字段是本机声明，不替代服务端实际授权。
+
+### 窄等价映射与覆盖率交接
+
+`sonar map CHECK SONAR_METRIC_KEY UNIT` 只接受显式声明 `projectMetric: true` 且 `scope: []` 的独立项目整体门禁单指标分项（无 `source`/`inputs`/`requires`/测试/附件/`findingExits`，恰一个必填带阈值指标）；映射绑定检查语义摘要、本地指标名、Sonar 指标键、单位、阈值精度、`scope=project` 与授权修订，需已有启用的自动授权；`sonar unmap CHECK` 移除映射。形状不符返回 `ineligible_check`，单位不匹配/非法指标键返回 `invalid_target`，无自动授权返回 `remote_authorization_missing`。
+
+运行时仅在以下条件全部满足时以 Sonar 证据窄等价替代该分项：
+
+- 本次为完整项目执行（`scope.actual="full"` 且无增量/历史基线），且存在本次唯一 CE 任务 → `analysisId` → 质量门禁条件（未被忽略、无重复/歧义）；
+- 该条件的 `metricKey`、比较方向（本地 `gte` 对应 Sonar `LT`；本地 `lte` 对应 `GT`）、`errorThreshold`、`actualValue` 精确十进制比较结果与条件/门禁状态一致；
+- 匹配时 `source="sonar"`、`metrics[].source="sonar:<metricKey>"`、`expected=[]`、`covered=[]`（不复制成文件覆盖），本地工具调用 0 次且不产生本地回执。
+
+任何缺条件、不匹配、被忽略、重复/歧义、映射未选/已改/授权变更或不可比时走保守路径：本地执行或按既有回执契约合法复用。需要文件覆盖、规则语义、历史基线、findings、混合/多指标、自定义分析、产物生产者或依赖其产物的检查永远本地执行/合法复用，不因项目整体门禁匹配而跳过；不声称通用 Sonar 等价。真实门禁 `ERROR` 即使本地全绿仍退出 1；必检证据缺失退出 2。
+
+**同快照覆盖率产物交接**：声明附件 `kind` 的本地构建/测试/覆盖率项在扫描前执行或合法复用，其通过校验的本次产物字节写入同一私有运行目录下的兄弟目录 `coverage-handoff/`（位于源码树与 Scanner 工作目录之外，随运行临时区清理）；只使用本次快照物化并复核的实际文件清单与该 handoff 摘要，不读工作区旧文件或上次残留。支持的显式 `kind`：
+
+- 通用 XML：`coverage`、`coverage-generic`、`coverage-generic-xml`、`coverage-xml` → `-Dsonar.coverageReportPaths=`
+- JaCoCo XML：`coverage-jacoco`、`coverage-jacoco-xml`、`jacoco`、`jacoco-xml` → `-Dsonar.coverage.jacoco.xmlReportPaths=`
+- JS/TS LCOV：`coverage-lcov`、`lcov`、`coverage-javascript-lcov`、`javascript-lcov`、`coverage-js-lcov`、`js-lcov` → `-Dsonar.javascript.lcov.reportPaths=`
+
+同格式多文件用逗号连接；任何其他以 `coverage`/`jacoco`/`lcov` 开头但未列出的格式必须返回 `unsupported_coverage_format` 并阻断本次上传（零 Scanner/零远端请求），不得默默按通用 XML 传入。
+
+## 同仓多 Worktree
+
+```sh
+xmochi repo authorize
+xmochi repo status
+xmochi repo revoke
+```
+
+- 先完成原受信根的本地 `trust.json` 与一次本地检查；项目配置 `.xmochi/project.json` 随 Git 共享；可选公开 `sonar: {service, key}` 只携带公开目标，不含凭据，不自行授权。
+- `repo authorize` 在当前项目配置存在的 Git 仓库显式授予共享范围，写入受保护 `<state>/repos/<project>.json`，绑定项目、原始受信根、Git 公共目录规范化真实路径与目录真实身份（Linux/macOS 使用设备号+inode；Windows 使用规范化公共目录身份）、启用状态与修订。当前根与受信根都必须是同一仓库的 Git 注册 Worktree（按 Git top-level 与双向 `.git`/`worktrees/.../gitdir`/`commondir` 登记核对）。
+- 授权后，每个含同一项目配置的同仓注册 Worktree（包括授权后新建的 `git worktree add`）可直接 `check`，共享本机受信项目检查执行边界与自动上传授权（需显式 `sonar authorize`）；每个 Worktree 使用独立工作区快照、索引/产物、回执与计划，跨 Worktree 不互相发现/复用回执，跨 Worktree `--recheck` 返回 `invalid_plan`。共享范围不扩展到 `baseline propose`、正式基线或远端历史写入。
+- 不继承：独立 clone（公共目录身份不同）、复制出的普通目录/非 Git 配置、伪造 `.git` 指针、未执行 `repo authorize` 的旧单根配置；Worktree 中公开 `sonar` 目标与权威绑定不符、检查命令/规则摘要改变、信任策略不匹配时返回 `untrusted_command`，不执行本地工具、不读凭据、不探测 Scanner、不发起网络请求或上传。
+- 自动上传授权在存在仓库授权记录时必须绑定当前仓库真实身份与非重用修订；重新 `repo authorize` 递增修订会使旧自动授权失效（主根与兄弟根一致），需要重新 `sonar authorize`。`repo revoke` 先原子禁用权威记录并递增修订，再撤销自动授权记录（清空映射/递增修订）；即使辅助清理失败，权威记录已禁用且任何根都不能再使用旧自动上传（输出 `authorityRevoked`/`autoRevoked`/`cleanupError` 反映结果）。原始受信根的本地单根信任仍有效时，可继续显式 `check --remote-scan`（若其本地授权有效）。
+- 错误：非 Git/无注册 Worktree/不可用返回 `repo_unavailable`；当前根与受信根非同一仓库返回 `repo_mismatch`；无仓库授权记录时 `repo revoke` 返回 `repo_authorization_missing`；无效共享目标等返回 `untrusted_command`；`repo status` 顶层 `pass`/0 只表示查询完成，需看 `authorization.valid`/`currentWorktree.valid`/`auto.valid`。
+
+## 错误恢复（补充）
+
+除 README 的常见表外，以下按阶段列出更完整的原因码与恢复方向。所有诊断优先用 `xmochi --json ...` 获取稳定字段；不要通过放宽权限、伪造 trust/registry、复制不明回执或关闭校验来“修好”。
+
+| 阶段/原因码 | 含义与恢复 |
+| --- | --- |
+| `usage_error`（2） | 参数/子命令/互斥选项错误；按 `xmochi help` 与本文命令格式修正。 |
+| `invalid_project` / `project_required` / `identity_conflict` / `plan_mismatch` / `write_failed` | `init` 项目标识非法/缺失/试图改写已有身份/摘要不匹配/写入失败；修正后重新预览并应用；`plan_mismatch` 与冲突不写文件。 |
+| `config_missing` / `no_checks` / `invalid_json` / `invalid_value` / `missing_field` / `duplicate_key` / `unsupported_schema` / `unsupported_adapter` | `.xmochi/project.json` 或策略/报告 JSON 缺失、严格解析失败、字段值非法或不支持的 schema/适配器；按 `reasons` 修正，当前适配器仅 `json-v1`。 |
+| `missing_entry` / `missing_tool` / `untrusted_command` | 项目配置缺入口、工具不可执行、或工作区外受保护策略/根/argv/规则摘要不匹配。先核对实际状态目录的 `trust.json`（路径见 README/上文）与项目根；由维护者在工作区外修复/补齐；不要放宽权限或照抄演示。共享 Worktree 先确认原受信根已 `repo authorize`。 |
+| `untrusted_receipt` / `stale_report` / `baseline_unverified` | 回执或正式基线结构/摘要/输入绑定不可信、过期或登记不匹配（见 README `untrusted_receipt` 说明）。核对 `registry/<project>/<producer>.json` 与 trust/项目配置一致性、权限与路径安全，用当前受信入口重新执行取得新回执；不要复制回执或关闭校验。 |
+| `timeout` / `output_limit` / `process_leak` / `cleanup_unconfirmed` / `canceled` | 工具超时、输出超限、派生子进程未回收、运行副本清理未确认或取消；修复挂起/子进程问题后重试；清理异常会阻断远端上传。 |
+| `scope_incomplete` / `zero_tests` / `tests_missing` / `incomplete_report` / `missing_attachment` / `metric_missing` / `metric_unit_mismatch` / `metric_invalid_limit` / `threshold_failed` | 覆盖/测试/完成标记/附件/指标控件不满足；补齐真实执行证据与正确单位/阈值；`threshold_failed` 为阻断性违规（退出 1），其余通常未完成（退出 2）。 |
+| `input_changed` / `invalid_plan` / `base_unavailable` / `invalid_base` / `git_unavailable` / `git_error` / `index_invalid` / `index_conflict` | 输入或引用在检查期间变化、原计划/基点不可用、非 Git 暂存模式、Git 对象/索引错误；在输入稳定后重新检查，必要时重新生成计划；不要沿用旧门禁。 |
+| `invalid_history` / `history_unapproved` / `missing_input` / `identity_uncertain` / `baseline_changed` | `baseline propose` 历史起点非法/未批准、历史输入缺失、身份证据不足或来源漂移；维护者审阅后补齐 `historyCommits`/`executionFiles` 或修复诊断，重新生成候选。 |
+| `ambiguous_target` / `binding_unverified` / `trust_missing` / `trust_revoked` / `untrusted` / `unverified` / `unavailable` / `credential_missing` / `credential_invalid` / `credential_forbidden` / `credential_changed` | Sonar 本地绑定/信任/事实/凭据问题；按 `sonar list`/`sonar status` 与上文顺序修复登记、凭据作用域/权限/ACL 或重新登记；403 改用项目限定用户令牌；不绕过/借用身份。 |
+| `portal_redirect` / `portal_auth_required` / `portal_login_page` / `connection_failed` / `remote_timeout` / `project_unverified` / `invalid_response` / `sonar_unavailable` | 来源/路径前缀不是 SonarQube 本身、网络失败、超时、项目键/凭据不匹配或响应无效；核对受信来源、路由与网络后重新显式发起；不会跟随跳转或转发凭据。 |
+| `scanner_missing` / `scanner_invalid` / `scanner_version_failed` / `scanner_version_unverified` / `scanner_start_failed` / `scanner_failed` / `scanner_timeout` / `scanner_report_missing` / `scanner_report_invalid` / `scanner_report_mismatch` / `scanner_changed` | Scanner 路径/配置/版本/运行/回执问题；通过 `--scanner` 提供官方 SonarScanner CLI 绝对路径与 Java 环境，核对权限与输出后重试；运行中变化会取消并需重新发起。 |
+| `task_failed` / `task_canceled` / `task_timeout` / `analysis_missing` / `gate_unknown` / `remote_gate_failed` / `submission_mismatch` / `submission_unverified` / `task_unverified` | Sonar 服务端任务/分析/门禁无法核验或失败；任务失败/门禁未知/超时退出 2；真实门禁 `ERROR` 退出 1（`remote_gate_failed`）；修复后重新执行。 |
+| `remote_authorization_missing` / `remote_authorization_invalid` / `authorization_changed` / `binding_changed` / `trust_changed` / `trust_revoked` / `identity_changed` / `unsupported_coverage_format` | 自动授权/映射/绑定/信任在运行中失效或覆盖率附件格式未知；核对 `sonar status`/`auto.valid`、重新 `sonar authorize`/`sonar map` 或改用受支持的覆盖率 kind；未知格式阻断上传。 |
+| `remote_required` | 配置要求远端结果但本次未取得合格远端证据；检查绑定/凭据/Scanner/远端状态后重试，不把本地结果当作满足远端必检。 |
+| `repo_unavailable` / `repo_mismatch` / `repo_authorization_missing` | 当前目录不是可用注册 Worktree、与受信根不是同一仓库、或尚未 `repo authorize`；在原受信根确认 Git 注册关系并执行 `repo authorize`；独立 clone/复制目录不继承。 |
+| `incomparable_version` / `unsupported_platform` / `no_release` / `release_fetch_failed` / `invalid_release` / `asset_unavailable` / `download_failed` / `checksum_invalid` / `checksum_mismatch` / `invalid_asset` / `replace_failed` / `update_failed` | 显式 `update` 的版本不可比较/平台不支持/无正式 Release/下载或校验失败/替换失败；旧安装保留，检查网络或使用正式 Release 构建后重试；安装脚本失败同样保留旧安装。 |
+
+## 升级细则
+
+- 安装脚本：重跑 `install.sh`/`install.ps1` 即升级到最新正式 Release；校验和与归档校验通过后才替换。失败（下载/校验/归档/权限/占用）保留现有二进制。
+- 显式更新：`xmochi update` 只在最新正式版更高且校验通过时替换当前实际可执行路径；同步保存旧文件备份并在校验失败时回滚。Windows 更新运行中的自身时先改名旧文件；若成功但旧备份被占用无法删除，返回 `warning` 并保留 `.xmochi-old-*`，退出 `xmochi` 后手动删除。
+- 自动提示：交互模式每 24 小时最多查询一次公开 Release 元数据，不自动安装；关闭用 `XMOCHI_NO_UPDATE_CHECK=1`。缓存损坏/权限异常/网络失败均静默跳过，不影响原命令退出码与 stdout。
+- 状态兼容：升级不会改写已有 `trust.json`/`registry`/封存回执；若旧规则或旧回执绑定过时，按错误恢复重新执行取得当前证据。
+
+## 平台原生验证边界
+
+公开仓库可核实的事实：
+
+- CI（`.github/workflows/ci.yml`）在 `ubuntu-latest`、`macos-26-intel`、`windows-latest` 运行 `go build ./...`、`go vet ./...` 与 `go test ./... -count=1`（macOS/Windows 测试超时为 15m），并检查 `install.sh` 语法与 `install.ps1` 解析，以及用 `scripts/release` 交叉构建/校验六个发布制品。
+- 发布工作流（`.github/workflows/release.yml`）在正式 `vX.Y.Z` tag 上先构建并校验六个资产，再发布含 `checksums.txt` 的正式 Release；发布前不会修改既有 Release，失败清理 draft。
+- 官方安装脚本与 [examples/quickstart.sh](../examples/quickstart.sh) / [examples/quickstart.ps1](../examples/quickstart.ps1) 已使用官方 v0.3.0 正式版在 **macOS arm64、Ubuntu x86_64、Windows x64（PowerShell 5.1）** 原生实测通过；**PowerShell 7、`darwin/amd64`、`linux/arm64`、`windows/arm64`** 等未原生验证，真实 Sonar/Scanner/凭据/升级网络路径也未验证。文档不声称所有平台均已原生通过。
+- 其他构建目标（`darwin/amd64`、`linux/arm64`、`windows/arm64`）由发布流程构建并校验归档/校验和/内嵌版本；本次未在对应平台原生运行。Windows 的只读备份清理、凭据 ACL、路径/重解析点与作业对象等行为不在 quickstart 覆盖范围，请以 Windows 实际输出和 CI/边界测试为准；遇到问题请按 [CONTRIBUTING.md](../CONTRIBUTING.md) 提交最小脱敏信息。
+
+## 相关文档
+
+- [README（简体中文）](../README.md) / [README (English)](../README.en.md)
+- [贡献指南](../CONTRIBUTING.md)
+- [行为准则](../CODE_OF_CONDUCT.md)
+- [安全报告说明](../SECURITY.md)
+- [变更记录](../CHANGELOG.md)

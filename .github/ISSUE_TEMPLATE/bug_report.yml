@@ -1,0 +1,80 @@
+name: Bug report
+description: Report a reproducible defect in xMochi
+title: "[Bug]: "
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for reporting a bug. Do not paste tokens, credentials, secrets, or sensitive private paths. For security vulnerabilities, follow SECURITY.md and do not post vulnerability details in a public issue.
+  - type: input
+    id: version
+    attributes:
+      label: xMochi version
+      description: Output of `xmochi version`.
+      placeholder: xmochi v0.3.0
+    validations:
+      required: true
+  - type: input
+    id: os_arch
+    attributes:
+      label: OS and architecture
+      description: Operating system, version, and CPU architecture.
+      placeholder: macOS 15 arm64 / Ubuntu 24.04 amd64 / Windows 11 amd64
+    validations:
+      required: true
+  - type: dropdown
+    id: install_method
+    attributes:
+      label: Installation method
+      options:
+        - install.sh
+        - install.ps1
+        - Built from source
+        - Other
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: Reproduction steps
+      description: Minimal steps or a minimal synthetic project that reproduces the issue.
+      placeholder: |
+        1. ...
+        2. ...
+        3. ...
+    validations:
+      required: true
+  - type: textarea
+    id: expected
+    attributes:
+      label: Expected behavior
+      description: What you expected to happen.
+    validations:
+      required: true
+  - type: textarea
+    id: actual
+    attributes:
+      label: Actual behavior
+      description: What happened, including relevant exit codes and JSON status/reasons.
+    validations:
+      required: true
+  - type: textarea
+    id: logs
+    attributes:
+      label: Redacted logs or output
+      description: Relevant command output with secrets, tokens, credentials, and private paths removed. Write N/A if none.
+      render: shell
+    validations:
+      required: true
+  - type: checkboxes
+    id: checks
+    attributes:
+      label: Pre-submission checks
+      options:
+        - label: I searched existing issues and did not find the same report.
+          required: true
+        - label: I removed tokens, credentials, secrets, and sensitive private paths from this report.
+          required: true
+        - label: This is not a security vulnerability report; I will follow SECURITY.md for security issues.
+          required: true
