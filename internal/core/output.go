@@ -32,6 +32,9 @@ func (o CheckOutput) MarshalJSON() ([]byte, error) {
 		} else {
 			m["remote"] = o.Remote
 		}
+		if o.RemoteRun != nil {
+			m["remoteRun"] = o.RemoteRun
+		}
 		if o.Items == nil {
 			m["items"] = []Item{}
 		} else {

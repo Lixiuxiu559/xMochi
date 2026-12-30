@@ -326,3 +326,141 @@ func parseFactStatus(source string, raw []byte) (core.FactRecord, *XError) {
 
 var _ = bytes.NewBuffer
 var _ = strings.TrimSpace
+
+// ReadCredentialReference returns only the stable non-secret reference digest
+// for the scoped credential record, allowing callers to detect removal or
+// replacement without handling or persisting the token again.
+func (e *Env) ReadCredentialReference(project, service, key string) (string, error) {
+	rec, err := e.ReadCredential(project, service, key)
+	if err != nil {
+		return "", err
+	}
+	return core.CredentialReferenceDigest(rec), nil
+}
+
+// ReadCredential resolves only the credential scoped to the exact project,
+// service and target key. It never searches alternative identities or
+// environment variables. Missing, malformed, mismatched or overly accessible
+// records fail with bounded credential reason codes and no secret output.
+func (e *Env) ReadCredential(project, service, key string) (*core.CredentialRecord, error) {
+	if !SafeSegment(project) || !SafeSegment(service) || !SafeSegment(key) {
+		return nil, xerr("credential_invalid", "invalid credential scope")
+	}
+	if ok, serr := e.stateDirExistsAndSafe(); serr != nil {
+		return nil, xerr("credential_invalid", "state directory unverified")
+	} else if !ok {
+		return nil, xerr("credential_missing", "credential missing")
+	}
+	p := filepath.Join(e.StateDir, "sonar", "credentials", project, service, key+".json")
+	if err := e.CheckProtected(p, true); err != nil {
+		if os.IsNotExist(unwrapPathErr(err)) {
+			return nil, xerr("credential_missing", "credential missing")
+		}
+		return nil, xerr("credential_invalid", "credential path rejected")
+	}
+	fi, lerr := os.Lstat(p)
+	if lerr != nil {
+		if os.IsNotExist(lerr) {
+			return nil, xerr("credential_missing", "credential missing")
+		}
+		return nil, xerr("credential_invalid", "credential unreadable")
+	}
+	if isLinkOrReparse(fi) || !fi.Mode().IsRegular() {
+		return nil, xerr("credential_invalid", "credential file invalid")
+	}
+	if err := checkOwnerOnlyFilePlatform(p, fi); err != nil {
+		return nil, xerr("credential_invalid", "credential file permissions invalid")
+	}
+	data, rerr := readNoSymlink(p, maxJSONBytes)
+	if rerr != nil {
+		if os.IsNotExist(unwrapPathErr(rerr)) {
+			return nil, xerr("credential_missing", "credential missing")
+		}
+		return nil, xerr("credential_invalid", "credential unreadable")
+	}
+	rec, xe := parseCredential(project, service, key, data)
+	if xe != nil {
+		return nil, xerr("credential_invalid", "credential record invalid")
+	}
+	return rec, nil
+}
+
+func parseCredential(project, service, key string, raw []byte) (*core.CredentialRecord, *XError) {
+	v, e := sj.Parse(raw)
+	if e != nil {
+		return nil, fromSJ(e)
+	}
+	o, e := sj.AsObject(v, "$")
+	if e != nil {
+		return nil, fromSJ(e)
+	}
+	allowed := []string{"schema", "project", "service", "key", "identity", "scopes", "token"}
+	if xe := requireKeys(o, "$", allowed, allowed); xe != nil {
+		return nil, xe
+	}
+	schema, _, xe := getInt(o, "schema", "$", true)
+	if xe != nil {
+		return nil, xe
+	}
+	if schema != 1 {
+		return nil, xerr("unsupported_schema", "unsupported credential schema")
+	}
+	rec := &core.CredentialRecord{}
+	var err *sj.Error
+	if rec.Project, err = sj.AsString(o["project"], "$.project"); err != nil {
+		return nil, fromSJ(err)
+	}
+	if rec.Service, err = sj.AsString(o["service"], "$.service"); err != nil {
+		return nil, fromSJ(err)
+	}
+	if rec.Key, err = sj.AsString(o["key"], "$.key"); err != nil {
+		return nil, fromSJ(err)
+	}
+	if rec.Identity, err = sj.AsString(o["identity"], "$.identity"); err != nil {
+		return nil, fromSJ(err)
+	}
+	if rec.Token, err = sj.AsString(o["token"], "$.token"); err != nil {
+		return nil, fromSJ(err)
+	}
+	if rec.Project != project || rec.Service != service || rec.Key != key {
+		return nil, xerr("credential_mismatch", "credential scope does not match target")
+	}
+	if !safeCredentialText(rec.Identity, 256) {
+		return nil, xerr("invalid_value", "credential identity invalid")
+	}
+	if !safeCredentialText(rec.Token, 8192) {
+		return nil, xerr("invalid_value", "credential token invalid")
+	}
+	arr, e := sj.AsArray(o["scopes"], "$.scopes")
+	if e != nil {
+		return nil, fromSJ(e)
+	}
+	if len(arr) == 0 {
+		return nil, xerr("invalid_value", "credential scopes empty")
+	}
+	seen := map[string]bool{}
+	for i, x := range arr {
+		sc, e := sj.AsString(x, "$.scopes["+strconv.Itoa(i)+"]")
+		if e != nil {
+			return nil, fromSJ(e)
+		}
+		if (sc != "scan" && sc != "gate") || seen[sc] {
+			return nil, xerr("invalid_value", "credential scope invalid or duplicated")
+		}
+		seen[sc] = true
+		rec.Scopes = append(rec.Scopes, sc)
+	}
+	return rec, nil
+}
+
+func safeCredentialText(s string, max int) bool {
+	if s == "" || len(s) > max || strings.TrimSpace(s) != s {
+		return false
+	}
+	for _, r := range s {
+		if r <= 0x20 || r == 0x7f {
+			return false
+		}
+	}
+	return true
+}

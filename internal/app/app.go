@@ -29,6 +29,9 @@ type Backend interface {
 	LocateCandidate(project, producer, path string) (string, error)
 	VerifyReceiptStructure(project, producer string, reg *core.Registration, dir string, now time.Time) (*core.ReceiptEvidence, *core.Error)
 	PublishReceipt(project, producer string, reg *core.Registration, receipt *core.Receipt, inputBytes, reportRaw []byte, artifacts map[string][]byte) (string, error)
+	StageReceipt(project, producer string, reg *core.Registration, receipt *core.Receipt, inputBytes, reportRaw []byte, artifacts map[string][]byte) (string, error)
+	CommitStagedReceipt(token string) (string, error)
+	DiscardStagedReceipt(token string) error
 	LoadBaseline(path string) (*core.Baseline, []byte, error)
 	SavePlan(p *core.Plan) error
 	FindPlan(run string) (*core.Plan, string, error)
@@ -55,6 +58,7 @@ type Backend interface {
 	ReadBinding(project string) (*core.BindingRecord, bool, error)
 	WriteBinding(*core.BindingRecord) error
 	ReadFacts(project, source, service, key string) ([]core.FactRecord, error)
+	ReadCredential(project, service, key string) (*core.CredentialRecord, error)
 	PeekReceiptCheck(dir string) (string, bool)
 }
 

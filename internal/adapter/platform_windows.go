@@ -114,3 +114,13 @@ func fileSnapshotMode(rel string, fi os.FileInfo) string {
 	}
 	return "100644"
 }
+
+func checkOwnerOnlyFilePlatform(path string, fi os.FileInfo) error {
+	if fi == nil || fi.IsDir() {
+		return xerr("invalid_file", "protected file is not a regular file")
+	}
+	if err := winapi.CheckUserOnlyReadACL(path); err != nil {
+		return xerr("untrusted_source", "credential file ACL allows untrusted reads: "+err.Error())
+	}
+	return nil
+}

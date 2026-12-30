@@ -82,7 +82,7 @@ func resolveExecutable(dir, name string) (string, string) {
 	return exe, ""
 }
 
-func buildExecEnv(execTmp string) []string {
+func buildExecEnv(execTmp string, extra []string) []string {
 	home := filepath.Join(execTmp, "home")
 	tmp := filepath.Join(execTmp, "tmp")
 	gocache := filepath.Join(execTmp, "gocache")
@@ -91,7 +91,7 @@ func buildExecEnv(execTmp string) []string {
 	for _, d := range []string{home, tmp, gocache, gopath, tmpOut} {
 		_ = os.MkdirAll(d, 0o700)
 	}
-	return []string{
+	env := []string{
 		"PATH=" + os.Getenv("PATH"),
 		"HOME=" + home,
 		"TMPDIR=" + tmp,
@@ -109,6 +109,7 @@ func buildExecEnv(execTmp string) []string {
 		"XDG_CONFIG_HOME=" + filepath.Join(execTmp, "config"),
 		"XDG_DATA_HOME=" + filepath.Join(execTmp, "data"),
 	}
+	return append(env, extra...)
 }
 
 func groupAlive(pgid int) bool {

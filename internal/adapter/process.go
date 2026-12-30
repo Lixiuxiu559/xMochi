@@ -132,7 +132,7 @@ func RunProcess(spec ExecSpec) ExecResult {
 		_ = os.RemoveAll(execTmp)
 		return res
 	}
-	proc, err := startManagedProcess(exe, spec.Argv, spec.Dir, buildExecEnv(execTmp), outW, errW)
+	proc, err := startManagedProcess(exe, spec.Argv, spec.Dir, buildExecEnv(execTmp, spec.ExtraEnv), outW, errW)
 	if err != nil {
 		outR.Close()
 		outW.Close()

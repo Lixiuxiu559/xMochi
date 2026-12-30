@@ -8,6 +8,7 @@ import (
 	"os/signal"
 	"strings"
 	"syscall"
+	"time"
 
 	"github.com/Lixiuxiu559/xMochi/internal/adapter"
 	"github.com/Lixiuxiu559/xMochi/internal/app"
@@ -182,6 +183,8 @@ func parseCheck(args []string) (app.CheckRequest, string) {
 	modeSet := false
 	recheckSet := false
 	baseFlag := false
+	scannerSet := false
+	timeoutSet := false
 	for i := 0; i < len(args); i++ {
 		arg := args[i]
 		switch {
@@ -253,11 +256,48 @@ func parseCheck(args []string) (app.CheckRequest, string) {
 				return req, "--recheck requires a run id argument"
 			}
 			recheckSet = true
+		case arg == "--remote-scan":
+			req.RemoteScan = true
+		case arg == "--scanner":
+			if i+1 >= len(args) || strings.HasPrefix(args[i+1], "--") || args[i+1] == "" {
+				return req, "--scanner requires an absolute path"
+			}
+			i++
+			req.Scanner = args[i]
+			scannerSet = true
+		case strings.HasPrefix(arg, "--scanner="):
+			v := strings.TrimPrefix(arg, "--scanner=")
+			if v == "" {
+				return req, "--scanner requires an absolute path"
+			}
+			req.Scanner = v
+			scannerSet = true
+		case arg == "--remote-timeout":
+			if i+1 >= len(args) || strings.HasPrefix(args[i+1], "--") {
+				return req, "--remote-timeout requires a duration"
+			}
+			i++
+			d, derr := time.ParseDuration(args[i])
+			if derr != nil || d <= 0 {
+				return req, "--remote-timeout requires a positive duration"
+			}
+			req.RemoteTimeout = d
+			timeoutSet = true
+		case strings.HasPrefix(arg, "--remote-timeout="):
+			d, derr := time.ParseDuration(strings.TrimPrefix(arg, "--remote-timeout="))
+			if derr != nil || d <= 0 {
+				return req, "--remote-timeout requires a positive duration"
+			}
+			req.RemoteTimeout = d
+			timeoutSet = true
 		default:
 			return req, "unknown check argument: " + arg
 		}
 	}
 	_ = baseFlag
+	if (scannerSet || timeoutSet) && !req.RemoteScan {
+		return req, "--scanner and --remote-timeout require --remote-scan"
+	}
 	return req, ""
 }
 
@@ -267,6 +307,7 @@ func usageText() string {
 Usage:
   xmochi [--json] init [--preview] [--apply DIGEST] [--project ID]
   xmochi [--json] check [--full | --staged | --base REV | --recheck RUN] [--reuse PATH]...
+  xmochi [--json] check ... --remote-scan [--scanner ABS] [--remote-timeout DURATION]
   xmochi [--json] baseline propose --history REV --check ID
   xmochi [--json] sonar list|status|trust ID ORIGIN|revoke ID|bind ID KEY|unbind
   xmochi [--json] update
@@ -323,6 +364,13 @@ func renderCheck(o core.CheckOutput) string {
 			fmt.Fprintf(&b, "remote: state=%s service=%s key=%s bindingRevision=%s trustRevision=%s reasons=%s observedAt=%s validUntil=%s\n",
 				o.Remote.State, jsonVal(o.Remote.Service), jsonVal(o.Remote.Key), jsonVal(o.Remote.BindingRevision),
 				jsonVal(o.Remote.TrustRevision), jsonVal(o.Remote.Reasons), jsonVal(o.Remote.ObservedAt), jsonVal(o.Remote.ValidUntil))
+		}
+		if o.RemoteRun != nil {
+			fmt.Fprintf(&b, "remoteRun: state=%s gate=%s reasons=%s scannerVersion=%s\n",
+				o.RemoteRun.State, jsonVal(o.RemoteRun.Gate), jsonVal(o.RemoteRun.Reasons), jsonVal(o.RemoteRun.ScannerVersion))
+			if o.RemoteRun.Next != "" {
+				fmt.Fprintf(&b, "  next: %s\n", o.RemoteRun.Next)
+			}
 		}
 	}
 	for _, it := range o.Items {

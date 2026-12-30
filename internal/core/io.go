@@ -34,6 +34,12 @@ type CaptureResult struct {
 	GitAware    bool
 	BaseKind    string
 	IndexSig    string
+	// Fixed reference values observed when this run planned its input. Drift
+	// checks compare current resolutions against these values even when file
+	// manifests/contents remain identical.
+	HeadCommit    string
+	TargetCommit  string
+	BaseArgCommit string
 }
 
 type DriftResult struct {
@@ -53,6 +59,9 @@ type ExecSpec struct {
 	MaxStdout   int64
 	MaxStderr   int64
 	Cancel      <-chan struct{}
+	// ExtraEnv supplies narrowly scoped variables to this child only. Local
+	// check commands leave it empty; remote scanning uses it for its own token.
+	ExtraEnv []string
 }
 
 type ExecResult struct {

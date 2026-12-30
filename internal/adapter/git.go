@@ -989,6 +989,40 @@ func localScope(req string, actual, baseArg, base, target, reason *string) core.
 
 func strptr(s string) *string { return &s }
 
+func gitIndexSignature(root string, env []string) (string, *XError) {
+	raw, code, stderr, err := runGitWithEnv(context.Background(), root, env, nil, "ls-files", "--cached", "--stage", "-z", "--")
+	if err != nil {
+		return "", xerr("git_unavailable", err.Error())
+	}
+	if code != 0 {
+		return "", xerr("git_error", strings.TrimSpace(stderr))
+	}
+	return core.DigestBytes(raw), nil
+}
+
+func fixedHeadValue(root string, env []string) (string, bool) {
+	if oid, ok := gitResolveCommitWithEnv(root, "HEAD", env); ok {
+		return oid, true
+	}
+	return gitEmptyTreeWithEnv(root, env)
+}
+
+func fillWorkspaceGitRefs(root string, res *CaptureResult) *XError {
+	if !res.GitAware {
+		return nil
+	}
+	env := gitEnv()
+	if head, ok := fixedHeadValue(root, env); ok {
+		res.HeadCommit = head
+	}
+	sig, xe := gitIndexSignature(root, env)
+	if xe != nil {
+		return xe
+	}
+	res.IndexSig = sig
+	return nil
+}
+
 // CaptureInitial resolves the requested scope mode for a fresh check.
 func CaptureInitial(root string, cfg *core.Config, mode string, baseArg *string) *CaptureResult {
 	res := &CaptureResult{}
@@ -1002,6 +1036,10 @@ func CaptureInitial(root string, cfg *core.Config, mode string, baseArg *string)
 		res.Snapshot = snap
 		res.Scope = localScope("full", strptr("full"), nil, nil, nil, nil)
 		res.GitAware = gitRepo(root)
+		if xe := fillWorkspaceGitRefs(root, res); xe != nil {
+			res.Err = xe
+			return res
+		}
 		return res
 	case "base":
 		if baseArg == nil {
@@ -1043,6 +1081,11 @@ func CaptureInitial(root string, cfg *core.Config, mode string, baseArg *string)
 		res.Snapshot = snap
 		res.GitAware = true
 		res.BaseKind = "commit"
+		res.BaseArgCommit = oid
+		if xe := fillWorkspaceGitRefs(root, res); xe != nil {
+			res.Err = xe
+			return res
+		}
 		return res
 	case "staged":
 		env, envErr := stagedGitEnv(root)
@@ -1088,6 +1131,7 @@ func CaptureInitial(root string, cfg *core.Config, mode string, baseArg *string)
 		res.Snapshot = snap
 		res.GitAware = true
 		res.IndexSig = idxSig
+		res.HeadCommit = head
 		return res
 	case "incremental":
 		fallback := func(reason string) *CaptureResult {
@@ -1100,6 +1144,17 @@ func CaptureInitial(root string, cfg *core.Config, mode string, baseArg *string)
 			res.Scope = localScope("incremental", strptr("full"), nil, nil, cfg.Target, strptr(reason))
 			res.GitAware = gitRepo(root)
 			res.BaseKind = ""
+			if xe := fillWorkspaceGitRefs(root, res); xe != nil {
+				res.Err = xe
+				return res
+			}
+			// Degraded incremental still fixes whether/how the target ref
+			// resolves so later appearance/disappearance or movement is drift.
+			if cfg.Target != nil && *cfg.Target != "" {
+				if oid, ok := gitResolveCommit(root, *cfg.Target); ok {
+					res.TargetCommit = oid
+				}
+			}
 			return res
 		}
 		if !gitRepo(root) {
@@ -1164,6 +1219,12 @@ func CaptureInitial(root string, cfg *core.Config, mode string, baseArg *string)
 		res.Snapshot = snap
 		res.GitAware = true
 		res.BaseKind = "commit"
+		if xe := fillWorkspaceGitRefs(root, res); xe != nil {
+			res.Err = xe
+			return res
+		}
+		res.HeadCommit = head
+		res.TargetCommit = target
 		return res
 	default:
 		res.Err = xerr("usage_error", "unknown scope mode")
@@ -1210,6 +1271,15 @@ func CaptureRecheck(root string, cfg *core.Config, sc core.PlanScope) *CaptureRe
 		}
 		res.Snapshot = snap
 		res.GitAware = gitRepo(root)
+		if xe := fillWorkspaceGitRefs(root, res); xe != nil {
+			res.Err = xe
+			return res
+		}
+		if req == "incremental" && sc.Target != nil {
+			if oid, ok := gitResolveCommit(root, *sc.Target); ok {
+				res.TargetCommit = oid
+			}
+		}
 		return res
 	}
 	if req == "staged" {
@@ -1231,6 +1301,11 @@ func CaptureRecheck(root string, cfg *core.Config, sc core.PlanScope) *CaptureRe
 		res.Snapshot = snap
 		res.GitAware = true
 		res.IndexSig = idxSig
+		// Fix the HEAD observed at the start of this staged recheck as the
+		// drift baseline while the original scope/base still defines range.
+		if curHead, ok := fixedHeadValue(root, env); ok {
+			res.HeadCommit = curHead
+		}
 		if t, ok := gitObjectTypeWithEnv(root, base, env); ok {
 			res.BaseKind = t
 		}
@@ -1270,15 +1345,31 @@ func CaptureRecheck(root string, cfg *core.Config, sc core.PlanScope) *CaptureRe
 				res.Layers = layers
 			}
 		}
+		if sc.Target != nil {
+			if target, ok := gitResolveCommit(root, *sc.Target); ok {
+				res.TargetCommit = target
+			}
+		}
+	}
+	if req == "base" && sc.BaseArg != nil && *sc.BaseArg != "" {
+		if curBase, ok := gitResolveCommit(root, *sc.BaseArg); ok {
+			res.BaseArgCommit = curBase
+		}
 	}
 	res.Snapshot = snap
 	res.GitAware = true
 	res.BaseKind = "commit"
+	if xe := fillWorkspaceGitRefs(root, res); xe != nil {
+		res.Err = xe
+		return res
+	}
 	return res
 }
 
 // DetectDrift recaptures current input and reports changed paths vs the
-// snapshot used for the run.
+// snapshot used for the run. It also compares the fixed reference/index
+// values captured with the original plan so reference movement with identical
+// file contents is reported as drift.
 func DetectDrift(root string, res *CaptureResult) DriftResult {
 	dr := DriftResult{}
 	if res == nil || res.Snapshot == nil {
@@ -1288,6 +1379,14 @@ func DetectDrift(root string, res *CaptureResult) DriftResult {
 	actual := ""
 	if res.Scope.Actual != nil {
 		actual = *res.Scope.Actual
+	}
+	markRefsChanged := func() {
+		dr.RefsChanged = true
+		dr.AllAffected = true
+	}
+	markIndexChanged := func() {
+		dr.IndexChanged = true
+		dr.AllAffected = true
 	}
 	var newSnap *Snapshot
 	var err error
@@ -1307,36 +1406,65 @@ func DetectDrift(root string, res *CaptureResult) DriftResult {
 			return dr
 		}
 		if newSig != res.IndexSig {
-			dr.IndexChanged = true
-			dr.AllAffected = true
+			markIndexChanged()
 		}
-		// Also detect HEAD ref movement for staged mode.
-		if res.BaseKind == "commit" && res.Scope.Base != nil {
-			if curHead, ok := gitResolveCommitWithEnv(root, "HEAD", env); ok && curHead != *res.Scope.Base {
-				dr.RefsChanged = true
-				dr.AllAffected = true
+		fixedHead := res.HeadCommit
+		if fixedHead == "" && res.Scope.Base != nil {
+			fixedHead = *res.Scope.Base
+		}
+		curHead, ok := fixedHeadValue(root, env)
+		if ok {
+			if fixedHead == "" || curHead != fixedHead {
+				markRefsChanged()
 			}
+		} else if fixedHead != "" {
+			markRefsChanged()
 		}
 	} else {
+		gitAwareNow := gitRepo(root)
 		newSnap, err = captureWorkspace(root, res.GitAware)
 		if err != nil {
 			dr.Err = err
 			dr.AllAffected = true
 			return dr
 		}
-		if cur == "incremental" && actual == "incremental" {
-			if head, ok := gitResolveCommit(root, "HEAD"); ok {
-				// Compare to the head observed by layer capture is not stored;
-				// any HEAD movement is handled through content/manifest and
-				// target resolution differences below.
-				_ = head
-			}
-			if res.Scope.Target != nil {
-				if tgt, ok := gitResolveCommit(root, *res.Scope.Target); ok {
-					// store target change implicitly: if target moves while the
-					// fixed base stays the same, net changes from base can change.
-					_ = tgt
+		if res.GitAware != gitAwareNow {
+			markRefsChanged()
+		}
+		if res.GitAware && gitAwareNow {
+			env := gitEnv()
+			if res.HeadCommit != "" {
+				curHead, ok := fixedHeadValue(root, env)
+				if !ok || curHead != res.HeadCommit {
+					markRefsChanged()
 				}
+			}
+			curSig, sxe := gitIndexSignature(root, env)
+			if sxe != nil {
+				dr.Err = sxe
+				dr.AllAffected = true
+				return dr
+			}
+			if res.IndexSig != "" && curSig != res.IndexSig {
+				markIndexChanged()
+			}
+		}
+		if cur == "incremental" && res.Scope.Target != nil {
+			curTarget := ""
+			if oid, ok := gitResolveCommit(root, *res.Scope.Target); ok {
+				curTarget = oid
+			}
+			if curTarget != res.TargetCommit {
+				markRefsChanged()
+			}
+		}
+		if cur == "base" && res.Scope.BaseArg != nil && *res.Scope.BaseArg != "" {
+			curBase := ""
+			if oid, ok := gitResolveCommit(root, *res.Scope.BaseArg); ok {
+				curBase = oid
+			}
+			if curBase != res.BaseArgCommit {
+				markRefsChanged()
 			}
 		}
 	}
@@ -1359,8 +1487,8 @@ func DetectDrift(root string, res *CaptureResult) DriftResult {
 	}
 	sort.Strings(changed)
 	dr.ChangedPaths = changed
-	// Track a digest of the current net diff for incremental/base so a HEAD or
-	// target movement is noticed even when workspace bytes look unchanged.
+	// Track a digest of the current net diff for incremental/base so workspace
+	// changes that stay outside the manifest are still noticed.
 	if (cur == "incremental" && actual == "incremental" || cur == "base") && res.Scope.Base != nil {
 		changes, err := gitDiffNames(root, false, *res.Scope.Base)
 		if err == nil {
@@ -1370,8 +1498,7 @@ func DetectDrift(root string, res *CaptureResult) DriftResult {
 			oldDiff := core.DigestBytes([]byte(strings.Join(res.NetChanges, "\x00")))
 			newDiff := core.DigestBytes([]byte(strings.Join(changes, "\x00")))
 			if oldDiff != newDiff {
-				dr.RefsChanged = true
-				// mark diff paths as changed for impact matching
+				markRefsChanged()
 				m := map[string]bool{}
 				for _, p := range dr.ChangedPaths {
 					m[p] = true

@@ -204,22 +204,34 @@ type RemoteStatus struct {
 	ValidUntil      *string  `json:"validUntil"`
 }
 
+// RemoteRun describes an explicitly authorized remote scan and gate readback.
+// It contains only fixed status enums and safe reason codes, never server
+// supplied diagnostics, identities, tokens or secret references.
+type RemoteRun struct {
+	State          string   `json:"state"`
+	Gate           *string  `json:"gate"`
+	Reasons        []string `json:"reasons"`
+	Next           string   `json:"next,omitempty"`
+	ScannerVersion *string  `json:"scannerVersion,omitempty"`
+}
+
 type CheckOutput struct {
-	Schema   int           `json:"schema"`
-	Command  string        `json:"command"`
-	Run      string        `json:"run"`
-	Project  *string       `json:"project"`
-	Status   string        `json:"status"`
-	Exit     int           `json:"exit"`
-	Reasons  []string      `json:"reasons"`
-	Scope    *Scope        `json:"scope,omitempty"`
-	Snapshot *string       `json:"snapshot,omitempty"`
-	HasSnap  bool          `json:"-"`
-	Baseline any           `json:"baseline,omitempty"`
-	HasBase  bool          `json:"-"`
-	Remote   *RemoteStatus `json:"remote,omitempty"`
-	Items    []Item        `json:"items,omitempty"`
-	ItemsSet bool          `json:"-"`
+	Schema    int           `json:"schema"`
+	Command   string        `json:"command"`
+	Run       string        `json:"run"`
+	Project   *string       `json:"project"`
+	Status    string        `json:"status"`
+	Exit      int           `json:"exit"`
+	Reasons   []string      `json:"reasons"`
+	Scope     *Scope        `json:"scope,omitempty"`
+	Snapshot  *string       `json:"snapshot,omitempty"`
+	HasSnap   bool          `json:"-"`
+	Baseline  any           `json:"baseline,omitempty"`
+	HasBase   bool          `json:"-"`
+	Remote    *RemoteStatus `json:"remote,omitempty"`
+	RemoteRun *RemoteRun    `json:"remoteRun,omitempty"`
+	Items     []Item        `json:"items,omitempty"`
+	ItemsSet  bool          `json:"-"`
 }
 
 type InitChange struct {
@@ -462,6 +474,15 @@ type BindingRecord struct {
 	Unreadable bool
 	Ambiguous  bool
 	Exists     bool
+}
+
+type CredentialRecord struct {
+	Project  string
+	Service  string
+	Key      string
+	Identity string
+	Scopes   []string
+	Token    string
 }
 
 type FactRecord struct {

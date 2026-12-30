@@ -92,6 +92,13 @@ func hasExecutablePermission(fi os.FileInfo) bool {
 	return fi != nil && !fi.IsDir() && fi.Mode().Perm()&0o111 != 0
 }
 
+func checkOwnerOnlyFilePlatform(_ string, fi os.FileInfo) error {
+	if fi == nil || fi.Mode().Perm()&0o077 != 0 {
+		return xerr("untrusted_source", "protected file must not be accessible by group or others")
+	}
+	return nil
+}
+
 func openRootEntryNoBlock(root *os.Root, name string) (*os.File, error) {
 	return root.OpenFile(name, os.O_RDONLY|syscall.O_NONBLOCK, 0)
 }

@@ -308,6 +308,7 @@ go run ./scripts/release verify --tag v0.1.0 --dir dist
 ```sh
 xmochi [--json] init [--preview | --apply DIGEST] [--project ID]
 xmochi [--json] check [--full | --staged | --base REV | --recheck RUN] [--reuse PATH]...
+xmochi [--json] check ... --remote-scan [--scanner ABS] [--remote-timeout DURATION]
 xmochi [--json] baseline propose --history REV --check ID
 xmochi [--json] sonar list|status|trust ID ORIGIN|revoke ID|bind ID KEY|unbind
 xmochi [--json] update
@@ -458,18 +459,30 @@ xmochi help | --help | -h
 
 `controlPath` 为 `null` 或缺失表示缺少分支证据；字符串 `unconditional` 只有在 `syntaxVerified: true` 时才归一为无条件 `[]`。条目可选 `locations` 数组按行列顺序列出该身份的全部原始位置（长度与 `count` 一致，首位置与 `line`/`column` 一致）；旧基线无该字段仍按原规则读取，不自动补造或改写旧原件。普通 `check` 对新格式条目逐次使用 `locations` 位置报告已修复项（按顺序保留重复位置），旧格式仍重复旧条目 `line`/`column`。
 
-### sonar（离线状态）
+### sonar（登记、离线状态与显式远端扫描）
 
 - `sonar trust ID ORIGIN` 登记/更新本机对 HTTPS 服务的信任（拒绝内嵌凭据与同名换址）；`revoke ID` 递增信任修订并撤销；`bind ID KEY` / `unbind` 管理当前项目唯一绑定，拒绝跨项目复用同一服务与目标键。
-- `sonar list` 展示登记服务；`sonar status` 按绑定、信任修订和可选只读事实文件 `sonar/facts/{ops,cred}/<project>/<service>/<key>/status.json` 计算固定八字段 `remote` 状态。首版不连接服务、不读取令牌、不探测、不扫描、不上传。
+- `sonar list` 展示登记服务；`sonar status` 按绑定、信任修订和可选只读事实文件 `sonar/facts/{ops,cred}/<project>/<service>/<key>/status.json` 计算固定八字段 `remote` 状态；登记、绑定与离线状态命令本身不连接服务、不读取凭据、不探测、不扫描、不上传。
 - 状态优先级与 `remote.reasons` 次序固定为：`ambiguous` → `untrusted` → `changed` → `unbound` → `unverified` → 事实冲突/不可用/凭据故障/无可用事实；输出时间统一为 UTC 并去掉小数尾零。
+- `check --remote-scan --scanner ABS [--remote-timeout DURATION]` 是唯一会触发远端扫描/上传的显式授权入口；仅项目绑定、`remoteRequired` 或日常 `check` 都不读取凭据、不启动 Scanner、不发起 Sonar 请求。未绑定项目即使带 `--remote-scan` 也不选择默认远端，本地检查照常裁决；配置了 `remoteRequired` 的检查缺少合格远端结果时仍退出 2 并保留本地分项。
+- **凭据与权限**：仅解析本机受保护目录 `sonar/credentials/<project>/<service>/<key>.json`（POSIX 仅属主可读写；Windows 另做专用 ACL 读取权限校验，拒绝任何非受信主体通过只读、继承等 ACE 读取该文件，对 callback allow、compound/对象变体及未知/无法安全解析的潜在授权 ACE 保守拒绝 `ErrUnsafeACL`，普通受保护路径仍保持原有仅写限制语义；严格解析 JSON、拒绝未知/重复字段与符号链接）中与权威绑定项目/服务/目标键完全一致的记录，字段为 `schema:1`、`project`、`service`、`key`、`identity`、`scopes`、`token`。`scopes` 必须同时包含 `scan`（上传并执行分析，需 SonarQube 项目 Execute Analysis 权限）与 `gate`（读取任务与质量门禁，需项目 Browse 权限）；`identity` 必须与 SonarQube 返回的提交者登录名一致。缺失、失效、错项目、权限不足均立即有界失败：不读取 stdin、不打开浏览器、不探测环境变量或相邻身份，不借用其他项目/服务的可用身份。令牌不进入 argv、URL、终端/JSON、诊断、普通日志、计划/回执/缓存或本地检查子进程环境；只通过本次独立 Scanner 子进程的环境变量 `SONAR_TOKEN` 传递，版本核对与本地检查子进程均不携带凭据。
+- **首版身份与权限**：支持**非管理员、按项目限定的 SonarQube 用户令牌**；该令牌只需在目标项目具备 `Browse` 与 `Execute Analysis` 权限（`gate` 读取任务/门禁需 Browse，`scan` 上传分析需 Execute Analysis），无需系统管理员权限。`.scopes` 是本机声明的所需权限范围，不替代服务端实际授权。本地合成验证覆盖权限范围、403 映射与不借旁路身份；真实非管理员、按项目限定的用户令牌端到端链已通过下方所述正式 HTTPS 联调验证。
+- **Project Analysis Token 限制**：仅项目分析令牌（Project Analysis Token）可能无法完成项目预检（`/api/components/show` 可能返回 403）；首版不绕过 403、不自动改用其他身份或回退到更低权限探测，403 保持有界失败并提示改用具备目标项目 Browse + Execute Analysis 的项目限定用户令牌。
+- **授权与等待后复核**：远端请求前先复用本机受信策略核准工作区根与项目命令授权；授权不通过（如未授权根目录复用项目 ID、策略缺失/失效）在读取凭据、启动 Scanner 或联网前按 `untrusted_command` 等既有语义有界失败。本地授权一旦失效即短路，后续不读取凭据（含凭据引用摘要）、不启动 Scanner、不联网。远端任务/门禁等待结束后、封存前与最终裁决前均再次复核本次输入快照及其固定引用、本地授权、Sonar 绑定/信任与凭据引用（仅比较内存中的安全摘要，不写 token）：任何一项变化均输出 `incomplete`/退出 2，保留本地结果与已有原因，失效相关本地项并丢弃本次刚封存的回执，清空旧远端门禁，不自动重新提交且不把旧远端通过当作当前通过。
+- **各模式输入与固定引用**：`full` 固定工作区快照，并在 Git 仓库中固定 HEAD 提交与索引状态；`staged` 固定索引对象快照、索引状态与 HEAD（未出生分支按空树），不受未暂存工作区变化影响；`base` 固定工作区快照、原 baseArg 的解析值与固定起点提交、HEAD 与索引状态；`incremental` 固定工作区快照、HEAD、目标引用解析值/不可解析状态、共同起点与索引状态（即使降级为 `actual=full` 也保留目标引用解析状态，运行中目标从不可解析变为可解析、可解析变为不可解析或解析值变化均报漂移）；`recheck` 保留原计划 scope（原 baseArg 文本与固定起点）用于范围计算，在本次开始时重新固定当前 HEAD/目标/baseArg 解析值/索引状态作为漂移基线（staged 复检开始前已移动的 HEAD 不误报，运行中再变化才报 `input_changed`）；复用同样适用。除文件路径与内容变化外，HEAD/目标/baseArg 引用或索引状态变化（即使文件清单与内容完全相同）以及新增未跟踪文件均判定 `input_changed` 并按既有语义丢弃受影响结论，不沿用旧门禁或有效回执。
+- **暂存封存、最终复核与原子发布**：回执先在 `state/receipt-staging/` 私有不可发现暂存区完整写入并校验全部文件/摘要；随后执行最终输入引用、本地授权、Sonar 绑定/信任与凭据引用复核。只有复核全部通过后才用原子重命名发布到 `state/sealed/` 的既有发现/复用位置；复核变化或暂存清理失败时不得发布，残留只可能留在不可发现的暂存区，常规发现（`ScanSealedCandidates`）、显式复用（`LocateCandidate`）和后续运行均不可见、不可采纳。暂存清理逐项拒绝符号链接/重解析点且不对链接目标调用权限调整；清理失败不依赖删除成功来保证不可见性。
+- **封存后最终复核与启动前同步确认**：快照物化完成后、实际启动 Scanner 进程前再做一次同步的本地授权、绑定/信任与凭据引用确认，失效时不启动 Scanner 且不把凭据放入子进程环境。暂存封存结束后、原子发布与最终裁决前再次复核上述输入/引用、本地授权、Sonar 绑定/信任与凭据引用；变化时按既有语义失效相关本地项、不发布暂存回执、清空旧门禁并退出 2，不把未通过复核的结果当作当前有效结果。
+- **扫描与回读**：`--scanner` 必须是官方 SonarScanner CLI 的绝对路径，启动前用 `--version` 核对 Scanner 版本；每次运行使用独立输入快照副本与全新工作目录，不采用项目内预置或旧的 `report-task.txt`；物化后、启动前同步复核授权/绑定信任/凭据引用，失效则不启动。流程固定为：先对受信来源做无凭据连接/路由探测（不跟随 301/302/303/307/308、不改路径、不跟随登录），再携带凭据核验固定 HTTPS 来源（含端口与路径前缀）上的项目键；随后以固定项目键启动 Scanner，只采信本次回执中的 `projectKey`、`serverUrl`、`ceTaskId`；只按该 `ceTaskId` 轮询 `/api/ce/task?id=...`，要求任务 ID、项目键、提交者匹配且 `SUCCESS` 并给出 `analysisId`；最后只按该 `analysisId` 请求 `/api/qualitygates/project_status?analysisId=...`，禁止回退 `latest` 或仅凭 `projectKey` 查询门禁。任务等待/失败/取消/超时、响应归属不符、缺少 `analysisId`、未知门禁均阻断并退出 2；真实门禁 `ERROR` 保留失败判定并退出 1。
+- **在途变化与阻断**：扫描、轮询或门禁回读期间绑定或信任修订变化时，立即取消旧任务客户端活动（终止本次 Scanner 进程组并取消请求）、停止后续发送、保留原目标与修订并输出 `changed`/`untrusted`，不改投新目标。门户/路由认证阻断（302/308、401 提示飞书登录、200 登录 HTML 页面等）输出固定原因码与可执行 `next`，停止该远端动作且无提交回执；不跟随跳转、不向门户转发凭据、不修改路径猜测、不弹浏览器。
+- **输出**：显式扫描结果写入 `check` 的 `remoteRun` 对象（`state`、`gate`、`reasons`、`next`、`scannerVersion`），与固定八字段 `remote` 分开；包含固定状态枚举与安全原因码，不回显服务端诊断、身份、令牌、秘密引用或内部路径。终端与 JSON 由同一结果生成，退出码仍为 0/1/2。
+- 隔离真扫描已验证 Community Build 26.12.0.136340 与官方 Scanner CLI 4.8.1.3023（本机为 26.12 的 Java 21+ 要求使用系统 Java 25，关闭旧版自带 JRE 11），在独立容器/网络与回环 TLS 代理下由 `check --remote-scan` 触发两条新任务→分析→门禁链（违规样本 `ERROR` → 合规样本 `OK`）。另已使用独立部署的 SonarQube Community Build（正式 HTTPS）、官方 Scanner CLI 与非管理员、按项目限定的用户令牌，对合成样本完成一次显式远端扫描的真实端到端联调：同次 CE 任务 → `analysisId` → 质量门禁回读 `OK`，CLI 返回 `pass`、退出码 `0`；产品默认远端超时保持 15 分钟。未连接现场 26.12 门户/SSO 入口。
 
 ## 已知边界与未实现项
 
 - **首个 GitHub Release 尚未发布**：在线一键安装与更新源在首个正式 Release 发布预编译制品和 `checksums.txt` 前不可用；安装与更新脚本会明确失败并保留既有安装。本文档不声明任何已发布版本号或可用下载地址。真实 GitHub Releases/API 网络路径未在本次本地验证中执行（以本地回环/`file://` 模拟源替代）；GitHub Actions 工作流已随源码提供并通过本地 YAML/静态检查与等价命令校验，但尚未在 GitHub 上实际运行，首次推送后的真实运行结果待验证。
 - 平台验证范围：macOS arm64 原生通过构建、Go 测试、CLI/安装/自更新与自动提示验证；Windows x64 原生通过构建、Go 测试、CLI/安装/自更新与真实交互控制台自动提示验证；Linux amd64 通过交叉构建并在 Ubuntu 22.04 x86_64 原生运行 CLI、`install.sh` 与 `xmochi update` 验证（未在 Linux 主机运行完整 Go 测试套件，CI 工作流将在 Ubuntu runner 上执行）；`darwin/amd64`、`linux/arm64`、`windows/arm64` 仅完成六目标交叉构建与归档/校验和/内嵌版本检查，未在对应架构原生运行。Windows 上依赖真实 `python3` 的少数外部解释器测试夹具在未安装 Python 时跳过，另有 Windows 原生 PowerShell 等价夹具覆盖。
 - `baseline propose` 只生成供人工审核的本机候选（私有状态目录内），未实现正式基线发布、维护者审核或恢复协议；`check` 只读正式基线，候选无豁免效力。
-- SonarQube 远端扫描/上传、在途撤销、CI 集成与 `baseline` 发布/恢复设施未实现；`sonar` 仅提供本地离线登记、绑定与状态判定。
+- SonarQube 客户端支持显式授权的隔离扫描、任务/门禁回读与在途撤销；服务端部署、门户/SSO 登录代理、令牌自动签发、Scanner 自动安装、专门 CI 集成与 `baseline` 发布/恢复设施不在当前范围内。非管理员项目限定用户令牌为要求支持的凭据类型，真实非管理员令牌完成预检→扫描→同提交者轮询→门禁回读的端到端链已按上文通过正式 HTTPS 联调验证。Windows 凭据读取 ACL：独立验收已在原生 Windows 夹具验证常规显式/继承只读 ACE 的拒绝；callback/不可判定潜在授权 ACE 在本版改为保守拒绝，当前轮仅以合成主体/权限掩码单测与 Windows 交叉构建/测试二进制编译验证判定逻辑与解析分支，**完整 Windows 适配器读文件链与回执回收未验证**；其余原有未验边界保留。
 - 原生报告适配器目前支持 `json-v1`；未实现依赖外部分析器原生格式的适配器，也不自动安装分析器。
 - 受信策略、生产者登记和基线采用本地文件布局，依赖操作系统文件权限；Linux/macOS 使用 `O_NOFOLLOW`/目录身份核验与 POSIX 权限位，Windows 使用重解析点拒绝、相对根句柄打开、目录身份核验与仅当前用户/系统/管理员可写的受保护 ACL，并用 Job Object 约束子进程树。Windows 上更新正在运行的 `xmochi.exe` 后若旧备份暂时无法删除，会保留 `.xmochi-old-*` 文件并给出 `warning`，需在退出后手动清理。MVP 未实现正式发布主机、锁恢复、独立审计链。
 - 自动更新提示与显式更新只访问公开 GitHub Release 元数据/正式制品；不支持预发布版本，不发送项目数据，不自动安装，不修改用户 shell 配置或系统 `PATH`，不提权。

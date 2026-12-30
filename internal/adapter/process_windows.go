@@ -265,7 +265,7 @@ func resolveExecutable(dir, name string) (string, string) {
 	return exe, ""
 }
 
-func buildExecEnv(execTmp string) []string {
+func buildExecEnv(execTmp string, extra []string) []string {
 	home := filepath.Join(execTmp, "home")
 	tmp := filepath.Join(execTmp, "tmp")
 	gocache := filepath.Join(execTmp, "gocache")
@@ -307,7 +307,7 @@ func buildExecEnv(execTmp string) []string {
 		env = append(env, "windir="+sr)
 		env = append(env, "PSModulePath="+filepath.Join(sr, "system32", "WindowsPowerShell", "v1.0", "Modules"))
 	}
-	return env
+	return append(env, extra...)
 }
 
 func createJobObject() (syscall.Handle, error) {

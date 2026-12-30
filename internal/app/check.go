@@ -19,6 +19,11 @@ type CheckRequest struct {
 	Reuse      []string
 	RecheckRun string
 	Cancel     <-chan struct{}
+	// RemoteScan explicitly authorizes one scanner upload and gate readback.
+	// Binding or ordinary check alone never authorizes remote scanning.
+	RemoteScan    bool
+	Scanner       string
+	RemoteTimeout time.Duration
 }
 
 type checkEntry struct {
@@ -124,6 +129,34 @@ func baseUnavailableOut(runID string, project string, sc core.PlanScope) core.Ch
 	}
 	withScope(&out, scope)
 	return out
+}
+
+func (a *App) remoteAuthorizationCheck(project, root string, cfg *core.Config, snap *core.Snapshot, entries []*checkEntry, frozenTP *core.TrustProject) (bool, string) {
+	if frozenTP == nil || canonicalPath(frozenTP.Root) != canonicalPath(root) {
+		return false, "untrusted_command"
+	}
+	freshTrust, _, present, err := a.b.ReadTrust()
+	if err != nil || !present || freshTrust == nil {
+		return false, "untrusted_command"
+	}
+	tp, ok := freshTrust.Projects[project]
+	if !ok || canonicalPath(tp.Root) != canonicalPath(root) {
+		return false, "untrusted_command"
+	}
+	if len(entries) == 0 {
+		return false, "untrusted_command"
+	}
+	tpCopy := tp
+	for _, ce := range entries {
+		if ce == nil || ce.rc.AuthCode != "" || !ce.rc.HasTrusted {
+			return false, "untrusted_command"
+		}
+		rcNow := resolveCheckPolicy(root, cfg, &tpCopy, ce.chk, snap)
+		if rcNow.AuthCode != "" || !rcNow.HasTrusted || !policyEquivalent(ce.rc, rcNow) {
+			return false, "untrusted_command"
+		}
+	}
+	return true, ""
 }
 
 func (a *App) RunCheck(req CheckRequest) core.CheckOutput {
@@ -1219,60 +1252,177 @@ func (a *App) RunCheck(req CheckRequest) core.CheckOutput {
 		}
 		pending = filtered
 	}
+	localAuthorized := func() (bool, string) {
+		return a.remoteAuthorizationCheck(project, root, cfg, snap, entries, frozenTP)
+	}
 	// Consistency / drift check before publishing conclusions.
-	driftReasons := []string{}
-	if dr := a.b.DetectInputDrift(root, capture); dr.Err != nil {
-		for i, ce := range entries {
-			if ce.affected && items[i].State != "not_applicable" {
-				markInputChanged(&items[i], nil, "input_changed")
-			}
-		}
-		driftReasons = append(driftReasons, "input_changed")
-	} else if len(dr.ChangedPaths) > 0 || dr.RefsChanged || dr.AllAffected {
-		changedSet := map[string]bool{}
-		for _, p := range dr.ChangedPaths {
-			changedSet[p] = true
-		}
-		invalidated := map[string]bool{}
-		for i, ce := range entries {
-			if ce == nil {
-				continue
-			}
-			hit := dr.AllAffected || dr.RefsChanged || dr.IndexChanged
-			if !hit {
-				closure := moduleClosure(cfg, ce.chk.Module)
-				for p := range changedSet {
-					if pathMatchesCheck(ce.chk, p) {
-						hit = true
-						break
-					}
-					owner := moduleForPath(cfg, p)
-					if owner != "" && closure[owner] {
-						hit = true
-						break
-					}
-				}
-			}
-			if hit && (ce.affected || len(ce.expected) > 0) {
-				invalidated[ce.chk.ID] = true
-				if items[i].State != "incomplete" || true {
+	runInputDriftCheck := func() ([]string, bool) {
+		reasons := []string{}
+		if dr := a.b.DetectInputDrift(root, capture); dr.Err != nil {
+			for i, ce := range entries {
+				if ce.affected && items[i].State != "not_applicable" {
 					markInputChanged(&items[i], nil, "input_changed")
-					driftReasons = append(driftReasons, "input_changed")
+				}
+			}
+			reasons = append(reasons, "input_changed")
+			return reasons, true
+		} else if len(dr.ChangedPaths) > 0 || dr.RefsChanged || dr.AllAffected || dr.IndexChanged {
+			changedSet := map[string]bool{}
+			for _, p := range dr.ChangedPaths {
+				changedSet[p] = true
+			}
+			invalidated := map[string]bool{}
+			for i, ce := range entries {
+				if ce == nil {
+					continue
+				}
+				hit := dr.AllAffected || dr.RefsChanged || dr.IndexChanged
+				if !hit {
+					closure := moduleClosure(cfg, ce.chk.Module)
+					for p := range changedSet {
+						if pathMatchesCheck(ce.chk, p) {
+							hit = true
+							break
+						}
+						owner := moduleForPath(cfg, p)
+						if owner != "" && closure[owner] {
+							hit = true
+							break
+						}
+					}
+				}
+				if hit && (ce.affected || len(ce.expected) > 0) {
+					invalidated[ce.chk.ID] = true
+					if items[i].State != "incomplete" || true {
+						markInputChanged(&items[i], nil, "input_changed")
+						reasons = append(reasons, "input_changed")
+					}
+				}
+			}
+			if len(invalidated) > 0 {
+				filtered := pending[:0]
+				for _, p := range pending {
+					if !invalidated[p.itemID] {
+						filtered = append(filtered, p)
+					}
+				}
+				pending = filtered
+			}
+			return reasons, true
+		}
+		return reasons, false
+	}
+	driftReasons, driftAny := runInputDriftCheck()
+	authPrePublish := true
+	var remoteScan *remoteScanOutcome
+	if req.RemoteScan {
+		canceled := false
+		if req.Cancel != nil {
+			select {
+			case <-req.Cancel:
+				canceled = true
+			default:
+			}
+		}
+		var rr remoteScanOutcome
+		switch {
+		case canceled:
+			rr = makeRemoteOutcome(remoteKindCanceled, []string{remoteReasonCanceled}, nil, nil)
+		case stopSchedule:
+			rr = makeRemoteOutcome(remoteKindIncomplete, []string{"cleanup_unconfirmed"}, nil, nil)
+		case driftAny:
+			rr = makeRemoteOutcome(remoteKindIncomplete, []string{"input_changed"}, nil, nil)
+		default:
+			if ok, reason := localAuthorized(); !ok {
+				if reason == "" {
+					reason = "untrusted_command"
+				}
+				rr = makeRemoteOutcome(remoteKindBlocked, []string{reason}, nil, nil)
+			} else {
+				rr = a.runRemoteScan(project, remoteTask, snap, runID, req, localAuthorized)
+			}
+		}
+		remoteScan = &rr
+		// After remote wait and before sealing/final decision: recheck this
+		// run's input snapshot, local authorization and credential reference.
+		postDriftReasons, postDriftAny := runInputDriftCheck()
+		if len(postDriftReasons) > 0 {
+			driftReasons = append(driftReasons, postDriftReasons...)
+		}
+		if driftAny || postDriftAny {
+			if remoteScan.kind == remoteKindOK || remoteScan.kind == remoteKindGateError {
+				over := makeRemoteOutcome(remoteKindIncomplete, []string{"input_changed"}, nil, remoteScan.public.ScannerVersion)
+				remoteScan = &over
+			}
+			pending = nil
+		}
+		postAuthOK := true
+		if ok, reason := localAuthorized(); !ok {
+			postAuthOK = false
+			if reason == "" {
+				reason = "untrusted_command"
+			}
+			for i, ce := range entries {
+				if !ce.affected && items[i].State == "not_applicable" {
+					continue
+				}
+				clearItemInvalid(&items[i], ce, reason)
+				track[i].reused = nil
+				track[i].violationReasons = nil
+				track[i].hadEvidence = false
+				invalidatedItems[ce.chk.ID] = true
+			}
+			finalPolicyReasons = append(finalPolicyReasons, reason)
+			pending = nil
+			if remoteScan.kind == remoteKindOK || remoteScan.kind == remoteKindGateError {
+				over := makeRemoteOutcome(remoteKindIncomplete, []string{reason}, nil, remoteScan.public.ScannerVersion)
+				remoteScan = &over
+			} else {
+				// Never retain credential metadata on an authorization failure.
+				remoteScan.credentialResolved = false
+				remoteScan.credentialDigest = ""
+				remoteScan.credentialProject = ""
+				remoteScan.credentialService = ""
+				remoteScan.credentialKey = ""
+			}
+		}
+		authPrePublish = postAuthOK
+		if postAuthOK {
+			if reason := a.remoteCredentialChangedReason(project, remoteScan); reason != "" {
+				pending = nil
+				if remoteScan.kind == remoteKindOK || remoteScan.kind == remoteKindGateError {
+					over := makeRemoteOutcome(remoteKindIncomplete, []string{reason}, nil, remoteScan.public.ScannerVersion)
+					remoteScan = &over
 				}
 			}
 		}
-		if len(invalidated) > 0 {
-			filtered := pending[:0]
-			for _, p := range pending {
-				if !invalidated[p.itemID] {
-					filtered = append(filtered, p)
-				}
+	} else {
+		authPrePublish, _ = localAuthorized()
+	}
+	// Recheck fixed-at-start binding/trust state before sealing conclusions.
+	remoteResolved := a.resolveRemoteFromTask(project, remoteTask)
+	if remoteScan != nil && (remoteScan.kind == remoteKindOK || remoteScan.kind == remoteKindGateError) && !remoteStateAllowsScan(remoteResolved) {
+		converted := makeRemoteOutcome(remoteKindBlocked, remoteBlockReasons(remoteResolved), nil, remoteScan.public.ScannerVersion)
+		remoteScan = &converted
+	}
+	// Stage pending receipts for surviving items in the hidden staging area,
+	// rechecking the latest trust policy and producer registration immediately
+	// before staging. Nothing is published to the discoverable sealed root yet.
+	type stagedReceiptRef struct{ itemID, token string }
+	stagedReceipts := []stagedReceiptRef{}
+	markReceiptFailure := func(itemID, msg string) {
+		for i := range items {
+			if items[i].ID == itemID {
+				items[i].State = "incomplete"
+				items[i].Reason = ptrStr("state_error")
+				items[i].Next = "回执封存失败（" + msg + "），修正私有状态目录后重试"
+				items[i].Issues = []core.Issue{}
+				items[i].Counts = core.Counts{}
+				items[i].SetBlocking(false)
+				track[i].violationReasons = nil
 			}
-			pending = filtered
 		}
 	}
-	// Publish pending receipts for surviving items, rechecking the latest
-	// trust policy and producer registration again immediately before sealing.
 	for _, pr := range pending {
 		var item *core.Item
 		var ce *checkEntry
@@ -1365,23 +1515,95 @@ func (a *App) RunCheck(req CheckRequest) core.CheckOutput {
 			}
 			continue
 		}
-		if _, err := a.b.PublishReceipt(project, pr.producer, reg, pr.receipt, pr.inputData, pr.reportRaw, pr.artifacts); err != nil {
-			msg := errCode(err)
-			for i := range items {
-				if items[i].ID == pr.itemID {
-					items[i].State = "incomplete"
-					items[i].Reason = ptrStr("state_error")
-					items[i].Next = "回执封存失败（" + msg + "），修正私有状态目录后重试"
-					items[i].Issues = []core.Issue{}
-					items[i].Counts = core.Counts{}
-					items[i].SetBlocking(false)
-					track[i].violationReasons = nil
-				}
+		if token, err := a.b.StageReceipt(project, pr.producer, reg, pr.receipt, pr.inputData, pr.reportRaw, pr.artifacts); err != nil {
+			markReceiptFailure(pr.itemID, errCode(err))
+		} else if token != "" {
+			stagedReceipts = append(stagedReceipts, stagedReceiptRef{itemID: pr.itemID, token: token})
+		}
+	}
+	// Final post-seal verification before decision: recheck this run's input
+	// snapshot/references, local authorization, Sonar binding/trust and
+	// credential reference. Any change invalidates just-published receipts and
+	// any old remote gate so stale results can never become a current pass.
+	finalInvalidation := false
+	postSealDriftReasons, postSealDriftAny := runInputDriftCheck()
+	if len(postSealDriftReasons) > 0 {
+		driftReasons = append(driftReasons, postSealDriftReasons...)
+	}
+	if postSealDriftAny {
+		finalInvalidation = true
+		if remoteScan != nil && (remoteScan.kind == remoteKindOK || remoteScan.kind == remoteKindGateError) {
+			over := makeRemoteOutcome(remoteKindIncomplete, []string{"input_changed"}, nil, remoteScan.public.ScannerVersion)
+			remoteScan = &over
+		}
+	}
+	finalAuthOK, finalAuthReason := localAuthorized()
+	if authPrePublish && !finalAuthOK {
+		if finalAuthReason == "" {
+			finalAuthReason = "untrusted_command"
+		}
+		finalInvalidation = true
+		for i, ce := range entries {
+			if !ce.affected && items[i].State == "not_applicable" {
+				continue
+			}
+			clearItemInvalid(&items[i], ce, finalAuthReason)
+			track[i].reused = nil
+			track[i].violationReasons = nil
+			track[i].hadEvidence = false
+			invalidatedItems[ce.chk.ID] = true
+		}
+		finalPolicyReasons = append(finalPolicyReasons, finalAuthReason)
+	}
+	if !finalAuthOK {
+		finalInvalidation = true
+		if remoteScan != nil && (remoteScan.kind == remoteKindOK || remoteScan.kind == remoteKindGateError) {
+			reason := finalAuthReason
+			if reason == "" {
+				reason = "untrusted_command"
+			}
+			over := makeRemoteOutcome(remoteKindIncomplete, []string{reason}, nil, remoteScan.public.ScannerVersion)
+			remoteScan = &over
+		} else if remoteScan != nil {
+			remoteScan.credentialResolved = false
+			remoteScan.credentialDigest = ""
+			remoteScan.credentialProject = ""
+			remoteScan.credentialService = ""
+			remoteScan.credentialKey = ""
+		}
+	}
+	if finalAuthOK && req.RemoteScan {
+		remoteResolved = a.resolveRemoteFromTask(project, remoteTask)
+		if remoteScan != nil && (remoteScan.kind == remoteKindOK || remoteScan.kind == remoteKindGateError) && !remoteStateAllowsScan(remoteResolved) {
+			finalInvalidation = true
+			converted := makeRemoteOutcome(remoteKindBlocked, remoteBlockReasons(remoteResolved), nil, remoteScan.public.ScannerVersion)
+			remoteScan = &converted
+		}
+		if remoteScan != nil && (remoteScan.kind == remoteKindOK || remoteScan.kind == remoteKindGateError) {
+			if reason := a.remoteCredentialChangedReason(project, remoteScan); reason != "" {
+				finalInvalidation = true
+				over := makeRemoteOutcome(remoteKindIncomplete, []string{reason}, nil, remoteScan.public.ScannerVersion)
+				remoteScan = &over
 			}
 		}
 	}
-	// Resolve fixed-at-start remote state at decision time (offline, no probing).
-	remoteResolved := a.resolveRemoteFromTask(project, remoteTask)
+	if finalInvalidation {
+		// Never publish staged receipts when any final post-seal check found a
+		// change. Cleanup failures leave content only in the hidden staging
+		// tree, outside state/sealed, so discovery/reuse cannot see it.
+		for _, st := range stagedReceipts {
+			_ = a.b.DiscardStagedReceipt(st.token)
+		}
+		stagedReceipts = nil
+	} else {
+		for _, st := range stagedReceipts {
+			if _, err := a.b.CommitStagedReceipt(st.token); err != nil {
+				_ = a.b.DiscardStagedReceipt(st.token)
+				markReceiptFailure(st.itemID, errCode(err))
+			}
+		}
+		stagedReceipts = nil
+	}
 	remoteRequiredUnmet := false
 	for _, ce := range entries {
 		if ce.chk.RemoteRequired {
@@ -1439,7 +1661,27 @@ func (a *App) RunCheck(req CheckRequest) core.CheckOutput {
 			}
 		}
 	}
-	if remoteRequiredUnmet && remoteResolved.State != "selected" {
+	remoteSatisfied := false
+	if remoteScan != nil {
+		switch remoteScan.kind {
+		case remoteKindOK:
+			remoteSatisfied = true
+		case remoteKindGateError:
+			remoteSatisfied = true
+			violationBlocking = true
+			for _, r := range remoteScan.public.Reasons {
+				addReason(r)
+			}
+		case remoteKindUnbound:
+			// Pure local result; remoteRequired below still blocks if requested.
+		default:
+			incompleteBlocking = true
+			for _, r := range remoteScan.public.Reasons {
+				addReason(r)
+			}
+		}
+	}
+	if remoteRequiredUnmet && !remoteSatisfied && remoteResolved.State != "selected" {
 		incompleteBlocking = true
 		addReason("remote_required")
 	}
@@ -1473,6 +1715,10 @@ func (a *App) RunCheck(req CheckRequest) core.CheckOutput {
 	}
 	remote := remoteResolved
 	out.Remote = &remote
+	if remoteScan != nil {
+		pub := remoteScan.public
+		out.RemoteRun = &pub
+	}
 	out.Items = items
 	return out
 }

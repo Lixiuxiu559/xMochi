@@ -19,9 +19,6 @@ import (
 // ErrLockBusy reports a non-blocking lock conflict.
 var ErrLockBusy = errors.New("lock busy")
 
-// ErrUnsafeACL reports a protected path whose ACL allows untrusted writes.
-var ErrUnsafeACL = errors.New("path ACL allows untrusted writes")
-
 const (
 	fileFlagOpenReparsePoint = 0x00200000
 	fileAttributeReparse     = 0x00000400
@@ -190,9 +187,20 @@ func isTransientRenameError(err error) bool {
 // filesystem when the replacement rename completes.
 func SyncDir(string) error { return nil }
 
-// FileModePrivate reports whether the ACL still restricts writes to the owner
+// CheckUserOnlyACL reports whether the ACL still restricts writes to the owner
 // and privileged system principals. It returns ErrUnsafeACL otherwise.
 func CheckUserOnlyACL(path string) error {
+	return checkACLPolicy(path, ACLPolicyOptions{RequireOwnerOnlyWrite: true})
+}
+
+// CheckUserOnlyReadACL reports whether the ACL additionally prevents any
+// untrusted principal from reading the path. It is used only for credential
+// records and does not change ordinary protected-path checks.
+func CheckUserOnlyReadACL(path string) error {
+	return checkACLPolicy(path, ACLPolicyOptions{RequireOwnerOnlyRead: true})
+}
+
+func checkACLPolicy(path string, policy ACLPolicyOptions) error {
 	info, dacl, aclSize, aceCount, err := readSecurity(path)
 	if err != nil {
 		return err
@@ -211,41 +219,77 @@ func CheckUserOnlyACL(path string) error {
 	if cerr != nil || cur == nil || !strings.HasPrefix(cur.Uid, "S-") {
 		return fmt.Errorf("%w: cannot determine current user SID", ErrUnsafeACL)
 	}
-	if !trustedSID(ownerStr, cur.Uid) {
-		return fmt.Errorf("%w: owner %s is not the current user", ErrUnsafeACL, ownerStr)
+	entries, err := readACLEntries(dacl, aclSize, aceCount, policy)
+	if err != nil {
+		return err
 	}
-	if dacl == nil {
-		return fmt.Errorf("%w: null DACL", ErrUnsafeACL)
+	return EvaluateACLPolicy(ownerStr, cur.Uid, dacl != nil, entries, policy)
+}
+
+// knownNonGrantingACE lists ACE types known not to grant access rights, so
+// the credential read policy may ignore them like the existing conservative
+// model. Callback/compound/object allow variants and unknown types are not in
+// this list and are rejected conservatively for credential reads.
+func knownNonGrantingACE(aceType uint8) bool {
+	switch aceType {
+	case 1, // ACCESS_DENIED_ACE_TYPE
+		2,  // SYSTEM_AUDIT_ACE_TYPE
+		3,  // SYSTEM_ALARM_ACE_TYPE
+		6,  // ACCESS_DENIED_OBJECT_ACE_TYPE
+		7,  // SYSTEM_AUDIT_OBJECT_ACE_TYPE
+		8,  // SYSTEM_ALARM_OBJECT_ACE_TYPE
+		10, // ACCESS_DENIED_CALLBACK_ACE_TYPE
+		12, // ACCESS_DENIED_CALLBACK_OBJECT_ACE_TYPE
+		13, // SYSTEM_AUDIT_CALLBACK_ACE_TYPE
+		14, // SYSTEM_ALARM_CALLBACK_ACE_TYPE
+		17, // SYSTEM_MANDATORY_LABEL_ACE_TYPE
+		18, // SYSTEM_RESOURCE_ATTRIBUTE_ACE_TYPE
+		19: // SYSTEM_SCOPED_POLICY_ID_ACE_TYPE
+		return true
 	}
-	if aceCount == 0 {
-		return nil
+	return false
+}
+
+func readACLEntries(dacl unsafe.Pointer, aclSize uint16, aceCount uint16, policy ACLPolicyOptions) ([]ACLEntry, error) {
+	if dacl == nil || aceCount == 0 {
+		return nil, nil
 	}
+	entries := make([]ACLEntry, 0, aceCount)
 	aclLen := uintptr(aclSize)
 	off := uintptr(8)
 	for i := 0; i < int(aceCount); i++ {
 		if off+4 > aclLen {
-			return fmt.Errorf("%w: malformed DACL", ErrUnsafeACL)
+			return nil, fmt.Errorf("%w: malformed DACL", ErrUnsafeACL)
 		}
 		aceType := *(*uint8)(unsafe.Add(dacl, off))
+		aceFlags := *(*uint8)(unsafe.Add(dacl, off+1))
 		aceSize := *(*uint16)(unsafe.Add(dacl, off+2))
 		if aceSize < 4 || off+uintptr(aceSize) > aclLen {
-			return fmt.Errorf("%w: malformed ACE", ErrUnsafeACL)
+			return nil, fmt.Errorf("%w: malformed ACE", ErrUnsafeACL)
 		}
 		var mask uint32
 		var sidPtr unsafe.Pointer
 		switch aceType {
 		case 0, 1: // ACCESS_ALLOWED_ACE / ACCESS_DENIED_ACE
 			if aceSize < 12 {
-				return fmt.Errorf("%w: malformed ACE", ErrUnsafeACL)
+				return nil, fmt.Errorf("%w: malformed ACE", ErrUnsafeACL)
 			}
 			mask = *(*uint32)(unsafe.Add(dacl, off+4))
 			sidPtr = unsafe.Add(dacl, off+8)
 		case 5, 6: // ACCESS_ALLOWED_OBJECT_ACE / ACCESS_DENIED_OBJECT_ACE
 			if aceSize < 12 {
-				return fmt.Errorf("%w: malformed object ACE", ErrUnsafeACL)
+				return nil, fmt.Errorf("%w: malformed object ACE", ErrUnsafeACL)
 			}
 			mask = *(*uint32)(unsafe.Add(dacl, off+4))
 			flags := *(*uint32)(unsafe.Add(dacl, off+8))
+			if policy.RequireOwnerOnlyRead && flags&^uint32(3) != 0 {
+				entries = append(entries, ACLEntry{
+					UnsafeAllow: true,
+					Inherited:   aceFlags&0x10 != 0,
+				})
+				off += uintptr(aceSize)
+				continue
+			}
 			sidOff := uintptr(12)
 			if flags&1 != 0 {
 				sidOff += 16
@@ -254,44 +298,35 @@ func CheckUserOnlyACL(path string) error {
 				sidOff += 16
 			}
 			if sidOff+8 > uintptr(aceSize) {
-				return fmt.Errorf("%w: malformed object ACE", ErrUnsafeACL)
+				return nil, fmt.Errorf("%w: malformed object ACE", ErrUnsafeACL)
 			}
 			sidPtr = unsafe.Add(dacl, off+sidOff)
 		default:
+			if policy.RequireOwnerOnlyRead && !knownNonGrantingACE(aceType) {
+				entries = append(entries, ACLEntry{
+					UnsafeAllow: true,
+					Inherited:   aceFlags&0x10 != 0,
+				})
+			}
 			off += uintptr(aceSize)
 			continue
 		}
 		if aceType == 0 || aceType == 5 {
-			if mask&writeMask != 0 {
+			needed := (policy.RequireOwnerOnlyWrite && mask&aclWriteMask != 0) ||
+				(policy.RequireOwnerOnlyRead && mask&aclReadMask != 0)
+			entry := ACLEntry{Allowed: true, Mask: mask, Inherited: aceFlags&0x10 != 0}
+			if needed {
 				sidStr, serr := sidToString(sidPtr)
 				if serr != nil {
-					return serr
+					return nil, serr
 				}
-				if !trustedSID(sidStr, cur.Uid) {
-					return fmt.Errorf("%w: ACE grants write to %s", ErrUnsafeACL, sidStr)
-				}
+				entry.SID = sidStr
 			}
+			entries = append(entries, entry)
 		}
 		off += uintptr(aceSize)
 	}
-	return nil
-}
-
-const writeMask = 0x00000002 | 0x00000004 | 0x00000010 | 0x00000040 | 0x00000100 |
-	0x00010000 | 0x00040000 | 0x00080000 | 0x02000000 | 0x10000000 | 0x40000000
-
-func trustedSID(sid, current string) bool {
-	if sid == current {
-		return true
-	}
-	switch sid {
-	case "S-1-5-18", // SYSTEM
-		"S-1-5-32-544", // BUILTIN\Administrators
-		"S-1-3-0",      // CREATOR OWNER
-		"S-1-3-4":      // OWNER RIGHTS
-		return true
-	}
-	return false
+	return entries, nil
 }
 
 type securityInfo struct {
