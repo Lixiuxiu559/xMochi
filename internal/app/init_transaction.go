@@ -8,6 +8,7 @@ import (
 	"path"
 	"path/filepath"
 	"reflect"
+	"runtime"
 	"strings"
 	"time"
 
@@ -75,19 +76,36 @@ func parseInitJournal(raw []byte) (*initJournal, *core.Error) {
 	return &j, nil
 }
 
-func (a *App) inspectPendingInitJournal() (bool, *initJournal, []byte, *core.Error) {
+type initJournalInspection struct {
+	Present bool
+	Journal *initJournal
+	Raw     []byte
+	Digest  string
+	Err     *core.Error // read or parse failure; callers must fail closed
+	ReadErr bool
+}
+
+// inspectPendingInitJournal distinguishes absent, present-valid, and
+// unreadable/unparsable states without writing anything. A read error is never
+// collapsed into "absent".
+func (a *App) inspectPendingInitJournal() initJournalInspection {
 	raw, present, err := a.b.ReadStateFileRaw(initJournalRel)
 	if err != nil {
-		return false, nil, nil, core.NewError(errCode(err), "读取初始化事务日志失败："+err.Error())
+		code := errCode(err)
+		if code == "" || code == "error" {
+			code = "state_error"
+		}
+		return initJournalInspection{Err: core.NewError(code, "读取初始化事务日志失败："+err.Error()), ReadErr: true}
 	}
 	if !present {
-		return false, nil, nil, nil
+		return initJournalInspection{}
 	}
+	dig := core.DigestBytes(raw)
 	j, xe := parseInitJournal(raw)
 	if xe != nil {
-		return true, nil, raw, xe
+		return initJournalInspection{Present: true, Raw: raw, Digest: dig, Err: xe}
 	}
-	return true, j, raw, nil
+	return initJournalInspection{Present: true, Journal: j, Raw: raw, Digest: dig}
 }
 
 func newStateFileExistedDirs(stateRoot, rel string) []string {
@@ -693,7 +711,7 @@ func (a *App) commitInteractiveInit(st *interactiveInitState, authRequired bool)
 		}
 		j.ConfigChanged = true
 		j.ConfigNewData = append([]byte{}, st.plan.desiredBytes...)
-		j.ConfigNewMode = uint32(perm)
+		j.ConfigNewMode = uint32(observableFileMode(runtime.GOOS, perm))
 		j.ConfigDirsExisted = newWorkspaceExistedDirs(st.root, configRel)
 	}
 	if writeReg {
@@ -703,7 +721,7 @@ func (a *App) commitInteractiveInit(st *interactiveInitState, authRequired bool)
 		}
 		j.StateFiles = append(j.StateFiles, initJournalStateFile{
 			Rel: st.regRel, Existed: st.regPres, Mode: uint32(st.regMode.Perm()), Data: append([]byte{}, st.regRaw...),
-			NewData: append([]byte{}, st.regBytes...), NewMode: uint32(perm),
+			NewData: append([]byte{}, st.regBytes...), NewMode: uint32(observableFileMode(runtime.GOOS, perm)),
 			ExistingDirs: newStateFileExistedDirs(a.b.StatePath(), st.regRel),
 		})
 	}
@@ -714,7 +732,7 @@ func (a *App) commitInteractiveInit(st *interactiveInitState, authRequired bool)
 		}
 		j.StateFiles = append(j.StateFiles, initJournalStateFile{
 			Rel: "trust.json", Existed: st.trPres, Mode: uint32(st.trMode.Perm()), Data: append([]byte{}, st.trRaw...),
-			NewData: append([]byte{}, st.trustBytes...), NewMode: uint32(perm),
+			NewData: append([]byte{}, st.trustBytes...), NewMode: uint32(observableFileMode(runtime.GOOS, perm)),
 			ExistingDirs: newStateFileExistedDirs(a.b.StatePath(), "trust.json"),
 		})
 	}

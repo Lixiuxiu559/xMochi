@@ -360,13 +360,13 @@ func (a *App) RunInit(req InitRequest) core.InitOutput {
 			return out
 		}
 		defer unlock()
-		present, _, _, jxe := a.inspectPendingInitJournal()
-		if jxe != nil && present {
-			out.Reasons = []string{jxe.Code}
-			out.Gaps = append(out.Gaps, recoverGap(jxe.Code, "待恢复的初始化事务日志无法解析："+jxe.Message, "由维护者检查状态目录中的 "+initJournalRel+" 后重试；未修改任何文件"))
+		ins := a.inspectPendingInitJournal()
+		if ins.Err != nil {
+			out.Reasons = []string{ins.Err.Code}
+			out.Gaps = append(out.Gaps, recoverGap(ins.Err.Code, ins.Err.Message+"；事务日志或状态目录无法读取/解析，保留现场未修改任何文件", "由维护者检查状态目录中的 "+initJournalRel+" 及其权限/类型后重试 xmochi init --recover；不会自动删除或改写日志"))
 			return out
 		}
-		if present {
+		if ins.Present {
 			if xe := a.recoverPendingInitTransactionLocked(); xe != nil {
 				out.Reasons = []string{xe.Code}
 				out.Gaps = append(out.Gaps, recoverGap(xe.Code, xe.Message, "事务日志已保留，修正冲突或外部修改后重新运行 xmochi init --recover；未覆盖外部新版本"))
@@ -381,20 +381,18 @@ func (a *App) RunInit(req InitRequest) core.InitOutput {
 	}
 	// Default preview/apply paths are read-only with respect to a pending init
 	// journal until an explicit recovery action or interactive consent.
-	if present, j, _, jxe := a.inspectPendingInitJournal(); present {
+	if ins := a.inspectPendingInitJournal(); ins.Err != nil || ins.Present {
 		code := "state_busy"
-		if jxe != nil {
-			code = jxe.Code
-		}
 		detail := "检测到待恢复的初始化事务日志 " + initJournalRel
-		if j != nil {
-			detail += "（事务根: " + j.Root + "）"
+		if ins.Journal != nil {
+			detail += "（事务根: " + ins.Journal.Root + "）"
 		}
-		if jxe != nil {
-			detail += "；日志无法解析: " + jxe.Message
+		if ins.Err != nil {
+			code = ins.Err.Code
+			detail += "；日志无法读取或解析: " + ins.Err.Message
 		}
 		out.Reasons = []string{code}
-		out.Gaps = append(out.Gaps, recoverGap(code, detail, "先运行 xmochi init --recover（或在普通 TTY 的 xmochi init 中明确确认恢复）在状态根独占锁内恢复待处理事务，再重新运行 init；默认预览/拒绝/旧 apply 不会自动恢复或写入"))
+		out.Gaps = append(out.Gaps, recoverGap(code, detail, "先由维护者核对/运行 xmochi init --recover（或在普通 TTY 的 xmochi init 中明确确认恢复）；默认预览/旧 apply 不会自动恢复、写入或忽略无法读取的日志"))
 		return out
 	}
 	// Validate explicit project option before reading any state.
@@ -452,17 +450,18 @@ func (a *App) RunInit(req InitRequest) core.InitOutput {
 			return out
 		}
 		defer unlock()
-		if present, j, _, jxe := a.inspectPendingInitJournal(); present {
+		if ins := a.inspectPendingInitJournal(); ins.Err != nil || ins.Present {
 			code := "state_busy"
-			if jxe != nil {
-				code = jxe.Code
-			}
 			detail := "锁内检测到待恢复的初始化事务日志 " + initJournalRel
-			if j != nil {
-				detail += "（事务根: " + j.Root + "）"
+			if ins.Journal != nil {
+				detail += "（事务根: " + ins.Journal.Root + "）"
+			}
+			if ins.Err != nil {
+				code = ins.Err.Code
+				detail += "；日志无法读取或解析: " + ins.Err.Message
 			}
 			out.Reasons = []string{code}
-			out.Gaps = append(out.Gaps, recoverGap(code, detail, "先运行 xmochi init --recover 或交互 init 明确确认恢复；旧 --apply 不会覆盖待恢复事务或自动回滚"))
+			out.Gaps = append(out.Gaps, recoverGap(code, detail, "先由维护者核对/运行 xmochi init --recover 或交互 init 明确确认恢复；旧 --apply 不会覆盖待恢复事务、自动回滚或忽略不可读日志"))
 			return out
 		}
 		plan, xe := build()

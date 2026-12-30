@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"path"
 	"path/filepath"
+	"runtime"
 	"sort"
 	"strings"
 
@@ -259,6 +260,10 @@ func verifyInputBindingSnapshot(snap *core.Snapshot, binding map[string]string) 
 // verifyArgv0Snapshot checks workspace-relative entry scripts against the
 // actual snapshot (mode and, when bound, trusted content digest).
 func verifyArgv0Snapshot(snap *core.Snapshot, rc *resolvedCheck) (string, string) {
+	return verifyArgv0SnapshotForOS(runtime.GOOS, snap, rc)
+}
+
+func verifyArgv0SnapshotForOS(goos string, snap *core.Snapshot, rc *resolvedCheck) (string, string) {
 	if rc == nil || len(rc.Argv) == 0 {
 		return "", ""
 	}
@@ -283,7 +288,7 @@ func verifyArgv0Snapshot(snap *core.Snapshot, rc *resolvedCheck) (string, string
 		return "untrusted_command", "相对入口脚本在快照中不可执行（mode=" + f.Mode + "）: " + clean + "；请修正权限后重新运行 xmochi init 审阅授权"
 	}
 	if rc.ToolIdentity != nil {
-		if rc.ToolIdentity.Mode&0o111 == 0 || rc.ToolIdentity.Digest != f.Digest {
+		if !snapshotToolIdentityExecutableAllowed(goos, rc.ToolIdentity.Mode) || rc.ToolIdentity.Digest != f.Digest {
 			return "untrusted_command", "相对入口脚本内容或执行模式与受信记录不一致: " + clean + "；请重新运行 xmochi init 审阅授权"
 		}
 	}
@@ -335,7 +340,11 @@ func (a *App) resolveLaunchExecutable(snap *core.Snapshot, workdir, root string,
 		return "", nil, "untrusted_command", "受信检查缺少可执行入口；请重新运行 xmochi init 审阅授权"
 	}
 	if clean, relative := workspaceRelativeEntry(rc.Argv[0]); relative {
-		ti, txe := a.b.ResolveToolIdentity(workdir, clean)
+		// Preserve explicit ./ relative semantics so resolution stays inside the
+		// materialized snapshot workdir and never falls back to PATH lookup (a
+		// top-level "./review-check.sh" must resolve workdir/review-check.sh).
+		relArgv0 := "./" + clean
+		ti, txe := a.b.ResolveToolIdentity(workdir, relArgv0)
 		if txe != nil {
 			if !requireTool && txe.Code == "missing_tool" {
 				return "", nil, "", ""
@@ -343,7 +352,7 @@ func (a *App) resolveLaunchExecutable(snap *core.Snapshot, workdir, root string,
 			return "", nil, txe.Code, toolFailureNext(rc.Argv, txe.Code)
 		}
 		f := snap.Files[clean]
-		if f == nil || ti.Digest != f.Digest || ti.Mode&0o111 == 0 {
+		if f == nil || ti.Digest != f.Digest || !snapshotToolIdentityExecutableAllowed(runtime.GOOS, ti.Mode) {
 			return "", nil, "untrusted_command", "实际物化快照中的入口脚本与授权快照不一致: " + clean + "；请重新运行 xmochi init 审阅授权"
 		}
 		execPath := ti.RealPath

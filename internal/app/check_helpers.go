@@ -296,29 +296,35 @@ func resolveCheckPolicy(root string, cfg *core.Config, tp *core.TrustProject, ch
 		rc.Scope = append([]string{}, tc.Scope...)
 	}
 	if !rc.MissingEntry && (rc.Req.Report == "json-v1" || tc.Adapter == "json@1") {
-		if rc.Req.Report != "json-v1" || tc.Adapter != "json@1" {
+		if rc.Req.Report != "json-v1" {
 			rc.AuthCode = "untrusted_command"
 			return rc
 		}
-		if tc.ProjectMetric != nil {
-			if *tc.ProjectMetric != chk.ProjectMetric {
+		// Entries carrying new binding fields were generated/reviewed under the
+		// built-in json@1 contract and stay strictly checked. Old hand-written
+		// json-v1 entries without new fields keep v0.3.0 semantics where
+		// adapter is any stable non-empty label (already validated above).
+		newBinding := tc.ProjectMetric != nil || tc.Scope != nil
+		if newBinding {
+			if tc.Adapter != "json@1" {
 				rc.AuthCode = "untrusted_command"
 				return rc
 			}
-			if chk.ProjectMetric {
-				if len(chk.Scope) != 0 || len(tc.Scope) != 0 {
+			if tc.ProjectMetric != nil {
+				if *tc.ProjectMetric != chk.ProjectMetric {
 					rc.AuthCode = "untrusted_command"
 					return rc
 				}
-			} else if len(tc.Scope) == 0 || !equalSortedStringSets(tc.Scope, chk.Scope) {
-				rc.AuthCode = "untrusted_command"
-				return rc
-			}
-			rc.Scope = append([]string{}, tc.Scope...)
-		} else if len(tc.Scope) > 0 || tc.Scope != nil {
-			// New normal JSON-v1 bindings carry a non-empty scope; old hand
-			// written entries without scope/projectMetric keep legacy semantics.
-			if chk.ProjectMetric || len(tc.Scope) == 0 || !equalSortedStringSets(tc.Scope, chk.Scope) {
+				if chk.ProjectMetric {
+					if len(chk.Scope) != 0 || len(tc.Scope) != 0 {
+						rc.AuthCode = "untrusted_command"
+						return rc
+					}
+				} else if len(tc.Scope) == 0 || !equalSortedStringSets(tc.Scope, chk.Scope) {
+					rc.AuthCode = "untrusted_command"
+					return rc
+				}
+			} else if chk.ProjectMetric || len(tc.Scope) == 0 || !equalSortedStringSets(tc.Scope, chk.Scope) {
 				rc.AuthCode = "untrusted_command"
 				return rc
 			}

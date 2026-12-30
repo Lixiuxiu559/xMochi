@@ -1,6 +1,7 @@
 package app
 
 import (
+	"bytes"
 	"fmt"
 	"io"
 	"path/filepath"
@@ -70,18 +71,18 @@ func (a *App) liveVerifyAllAuthChecks(root string, snap *core.Snapshot, checks [
 // callers keep using RunInit unchanged.
 func (a *App) RunInitInteractive(req InitRequest, in io.Reader, out io.Writer) int {
 	root := a.b.Root()
-	if present, j, _, jxe := a.inspectPendingInitJournal(); present {
+	if ins := a.inspectPendingInitJournal(); ins.Err != nil || ins.Present {
+		if ins.Err != nil {
+			fmt.Fprintf(out, "%s: %s\n初始化事务日志无法读取或解析（保留现场）；未写入、恢复或删除任何项目/授权文件。请由维护者检查状态目录中的 %s 后重试。\n", ins.Err.Code, ins.Err.Message, initJournalRel)
+			return 2
+		}
+		j := ins.Journal
 		if initCanceled(req.Cancel) {
 			fmt.Fprintln(out, "canceled: 已取消；检测到待恢复的 init 事务但未写入或恢复任何文件。")
 			return 2
 		}
 		fmt.Fprintln(out, "检测到共享状态根存在待恢复的 init 事务日志 "+initJournalRel+"；尚未写入、恢复或删除任何项目/授权文件。")
-		if j != nil {
-			fmt.Fprintf(out, "  待恢复事务根: %s；配置: %s；状态文件数: %d\n", j.Root, j.ConfigRel, len(j.StateFiles))
-		}
-		if jxe != nil {
-			fmt.Fprintf(out, "  事务日志无法解析: %s: %s\n", jxe.Code, jxe.Message)
-		}
+		fmt.Fprintf(out, "  待恢复事务根: %s；配置: %s；状态文件数: %d；日志摘要: %s\n", j.Root, j.ConfigRel, len(j.StateFiles), ins.Digest)
 		fmt.Fprint(out, "是否现在获取状态根独占锁恢复该待处理事务？[y/N] ")
 		ok, canceled, _ := readConfirmation(in, req.Cancel)
 		if canceled {
@@ -98,8 +99,22 @@ func (a *App) RunInitInteractive(req InitRequest, in io.Reader, out io.Writer) i
 			return 2
 		}
 		defer unlock()
-		// Re-inspect under the exclusive lock; only a journal still matching
-		// this transaction's expected new bytes will be rolled back.
+		// Consent is bound to the exact journal bytes/digest shown to the user;
+		// re-read under the exclusive lock and never recover a replaced/missing
+		// or unreadable journal.
+		ins2 := a.inspectPendingInitJournal()
+		if ins2.Err != nil {
+			fmt.Fprintf(out, "%s: %s\n锁内重新读取事务日志失败；未恢复未审阅内容、未修改任何文件（保留现场）。\n", ins2.Err.Code, ins2.Err.Message)
+			return 2
+		}
+		if !ins2.Present {
+			fmt.Fprintln(out, "state_busy: 待恢复事务日志在展示确认后已消失（可能已由其他恢复/事务处理）；未恢复任何内容、未修改任何文件，请重新运行 xmochi init 查看当前状态。")
+			return 2
+		}
+		if ins2.Digest != ins.Digest || !bytes.Equal(ins2.Raw, ins.Raw) {
+			fmt.Fprintln(out, "state_busy: 待恢复事务日志在展示确认后发生变化或被替换；拒绝恢复未审阅内容、未修改任何文件，请重新运行 xmochi init 并重新审阅。")
+			return 2
+		}
 		if xe := a.recoverPendingInitTransactionLocked(); xe != nil {
 			fmt.Fprintf(out, "%s: %s\n", xe.Code, xe.Message)
 			return 2
@@ -160,7 +175,11 @@ func (a *App) RunInitInteractive(req InitRequest, in io.Reader, out io.Writer) i
 		return 2
 	}
 	defer unlock()
-	if present, _, _, _ := a.inspectPendingInitJournal(); present {
+	if ins := a.inspectPendingInitJournal(); ins.Err != nil || ins.Present {
+		if ins.Err != nil {
+			fmt.Fprintf(out, "%s: %s\n锁内读取事务日志失败；未自动恢复、未写入任何项目或授权文件，请由维护者检查状态目录后重试。\n", ins.Err.Code, ins.Err.Message)
+			return 2
+		}
 		fmt.Fprintln(out, "state_busy: 锁内检测到待恢复的 init 事务日志 init-transaction.json；未自动恢复、未写入任何项目或授权文件。请先运行 xmochi init --recover 明确恢复后重新运行 xmochi init。")
 		return 2
 	}
@@ -327,7 +346,11 @@ func (a *App) runInteractiveSkeletonCommit(req InitRequest, out io.Writer, root,
 		return 2
 	}
 	defer unlock()
-	if present, _, _, _ := a.inspectPendingInitJournal(); present {
+	if ins := a.inspectPendingInitJournal(); ins.Err != nil || ins.Present {
+		if ins.Err != nil {
+			fmt.Fprintf(out, "%s: %s\n锁内读取事务日志失败；未自动恢复、未写入任何项目或授权文件，请由维护者检查状态目录后重试。\n", ins.Err.Code, ins.Err.Message)
+			return 2
+		}
 		fmt.Fprintln(out, "state_busy: 锁内检测到待恢复的 init 事务日志 init-transaction.json；未自动恢复、未写入任何项目或授权文件。请先运行 xmochi init --recover 明确恢复后重新运行 xmochi init。")
 		return 2
 	}

@@ -19,6 +19,8 @@ Notable changes to xMochi. Dates are formal GitHub Release publication dates (UT
 - Unified final authorization and receipt sealing under the shared state-root read lock (late revocation/disable/generation/run-revoke fail closed before sealing, discarded staging on `state_busy`, next reuse rechecked), and preserved state-root lock coordination for legacy `--apply`.
 - Added history-aware missing-registration rebuild (non-reusable generation + retained revoked runs), read-only pending-journal preview/refusal with explicit `xmochi init --recover`/interactive recovery, expected-new-bytes/mode recovery conflict detection, pre-write journal size cap, and updated bilingual documentation.
 
+- Fixed explicit root-relative `./entry` resolution so it stays inside the materialized snapshot (never PATH fallback), added Windows platform-observable executable/mode semantics for trust and journal recovery, restored legacy hand-written `json-v1` custom adapter labels while keeping new bindings/gofmt strict, distinguished journal absent/present/unreadable states and bound interactive recovery consent to the shown journal digest, and made process startup release callbacks exactly-once on every early-error/cancel/start path.
+
 ### Documentation
 
 - Rewrote `README.md` and `README.en.md` for current formal Releases, with two first-use paths, isolated example scripts, `init`/`check` status semantics, authorization recovery, and discoverable Sonar/worktree sections.

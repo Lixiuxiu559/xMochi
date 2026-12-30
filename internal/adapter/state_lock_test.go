@@ -130,3 +130,48 @@ func TestWriteFileAtomicStatusReportsReplacedOnPostRenameSyncFailure(t *testing.
 		t.Fatalf("rename should have replaced content before sync failure: %q %v", got, rerr)
 	}
 }
+
+func TestSharedAndExclusiveLockCompatibility(t *testing.T) {
+	base := canonicalTempBase(t)
+	env1 := &Env{Cwd: base, StateDir: filepath.Join(base, "state"), CacheDir: filepath.Join(base, "cache"), Clock: time.Now}
+	env2 := &Env{Cwd: base, StateDir: filepath.Join(base, "state"), CacheDir: filepath.Join(base, "cache"), Clock: time.Now}
+	sh1, err := env1.AcquireSharedLock("shared-test")
+	if err != nil {
+		t.Fatalf("first shared lock: %v", err)
+	}
+	sh2, err := env2.AcquireSharedLock("shared-test")
+	if err != nil {
+		sh1()
+		t.Fatalf("second shared lock must coexist: %v", err)
+	}
+	if ex, err := env1.AcquireLock("shared-test"); err == nil {
+		ex()
+		sh2()
+		sh1()
+		t.Fatal("exclusive lock must fail while shared locks held")
+	} else if errCodeOf(err) != "lock_busy" {
+		sh2()
+		sh1()
+		t.Fatalf("exclusive contention error=%v want lock_busy", err)
+	}
+	sh2()
+	sh1()
+	ex, err := env1.AcquireLock("shared-test")
+	if err != nil {
+		t.Fatalf("exclusive lock after shared release: %v", err)
+	}
+	if sh, err := env2.AcquireSharedLock("shared-test"); err == nil {
+		sh()
+		ex()
+		t.Fatal("shared lock must fail while exclusive lock held")
+	} else if errCodeOf(err) != "lock_busy" {
+		ex()
+		t.Fatalf("shared contention error=%v want lock_busy", err)
+	}
+	ex()
+	sh3, err := env2.AcquireSharedLock("shared-test")
+	if err != nil {
+		t.Fatalf("shared lock after exclusive release: %v", err)
+	}
+	sh3()
+}

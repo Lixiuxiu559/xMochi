@@ -80,6 +80,18 @@ func hasLiveMembersAfterWait(proc managedProcess) bool {
 // capped streams, an isolated process tree and bounded cleanup.
 func RunProcess(spec ExecSpec) ExecResult {
 	var res ExecResult
+	released := false
+	releaseStart := func() {
+		if released {
+			return
+		}
+		released = true
+		if spec.AfterStart != nil {
+			spec.AfterStart()
+			spec.AfterStart = nil
+		}
+	}
+	defer releaseStart()
 	if len(spec.Argv) == 0 {
 		res.StartError = "empty argv"
 		return res
@@ -110,18 +122,6 @@ func RunProcess(spec ExecSpec) ExecResult {
 		return res
 	}
 	res.ExecTmp = execTmp
-	released := false
-	releaseStart := func() {
-		if released {
-			return
-		}
-		released = true
-		if spec.AfterStart != nil {
-			spec.AfterStart()
-			spec.AfterStart = nil
-		}
-	}
-	defer releaseStart()
 	if spec.Cancel != nil {
 		select {
 		case <-spec.Cancel:
