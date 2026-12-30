@@ -899,6 +899,9 @@ func TestR4R3bApprovedJournalObjectBindingAndCleanupGuard(t *testing.T) {
 	if !bytes.Equal(beforeCfgA4, mustReadFileApp(t, cfgA4)) {
 		t.Fatal("explicit --recover disappearance must not modify targets")
 	}
+	if len(rec.Gaps) == 0 || !strings.Contains(rec.Gaps[0].Next, "事务目标未修改") || !strings.Contains(rec.Gaps[0].Next, "恢复执行前已消失") || strings.Contains(rec.Gaps[0].Next, "事务日志已保留") {
+		t.Fatalf("explicit --recover pre-apply disappearance next must match target-unchanged/absent-journal state: %+v", rec.Gaps)
+	}
 	initRecoveryBeforeApplyHook = nil
 
 	// 5) Cleanup guard: approved targets are rolled back, but journal is
@@ -915,6 +918,9 @@ func TestR4R3bApprovedJournalObjectBindingAndCleanupGuard(t *testing.T) {
 	}
 	if !bytes.Contains([]byte(rec.Gaps[0].Reason), []byte("事务目标已按已核准日志回滚")) || !bytes.Contains([]byte(rec.Gaps[0].Reason), []byte("新日志已保留且未删除")) {
 		t.Fatalf("cleanup replacement error must report rollback done + new journal preserved: %+v", rec.Gaps)
+	}
+	if len(rec.Gaps) == 0 || strings.Contains(rec.Gaps[0].Next, "事务日志已保留") || !strings.Contains(rec.Gaps[0].Next, "当前新日志已保留且未删除") || !strings.Contains(rec.Gaps[0].Next, "事务目标已按已核准日志回滚") {
+		t.Fatalf("cleanup replacement next must match rolled-back/new-journal-preserved state: %+v", rec.Gaps)
 	}
 	if _, err := os.Stat(cfgA5); !os.IsNotExist(err) {
 		t.Fatalf("approved targets should be rolled back before cleanup conflict: %v", err)
@@ -945,6 +951,9 @@ func TestR4R3bApprovedJournalObjectBindingAndCleanupGuard(t *testing.T) {
 	}
 	if _, err := os.Stat(trustA6); !os.IsNotExist(err) {
 		t.Fatalf("approved trust target should be rolled back: %v", err)
+	}
+	if len(rec.Gaps) == 0 || !strings.Contains(rec.Gaps[0].Next, "事务目标已按已核准日志回滚") || !strings.Contains(rec.Gaps[0].Next, "待恢复事务日志已不存在") || strings.Contains(rec.Gaps[0].Next, "事务日志已保留") {
+		t.Fatalf("explicit --recover cleanup disappearance next must match rolled-back/absent-journal state: %+v", rec.Gaps)
 	}
 	initRecoveryBeforeCleanupHook = nil
 

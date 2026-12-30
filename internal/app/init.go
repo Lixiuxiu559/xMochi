@@ -340,6 +340,28 @@ func gapReasons(gaps []core.InitChange) []string {
 }
 
 // RunInit implements preview and digest-bound idempotent apply.
+// recoverFailureNext produces state-consistent next-step guidance for an
+// explicit recovery failure without performing any extra file reads. The
+// recovery error messages already distinguish pre-apply vs cleanup phases.
+func recoverFailureNext(xe *core.Error) string {
+	msg := ""
+	if xe != nil {
+		msg = xe.Message
+	}
+	switch {
+	case strings.Contains(msg, "恢复执行前已消失"):
+		return "事务目标未修改，事务日志在恢复执行前已消失；请核对待恢复事务日志与目标状态，再按提示处理（必要时重新运行 xmochi init --recover）"
+	case strings.Contains(msg, "恢复清理前已消失"):
+		return "事务目标已按已核准日志回滚，待恢复事务日志已不存在；请核对当前事务目标与日志状态，再按提示处理"
+	case strings.Contains(msg, "恢复执行前发生变化或被替换") || strings.Contains(msg, "恢复执行前无法读取"):
+		return "事务目标未修改，当前新日志已保留且未删除；请核对当前事务日志与目标状态，重新审阅后再运行 xmochi init --recover"
+	case strings.Contains(msg, "恢复清理前发生变化或被替换") || strings.Contains(msg, "恢复清理前无法读取"):
+		return "事务目标已按已核准日志回滚，当前新日志已保留且未删除；请核对当前事务日志与目标状态，再按提示处理"
+	default:
+		return "核对当前事务日志与目标状态，再按提示处理；必要时重新运行 xmochi init --recover"
+	}
+}
+
 func (a *App) RunInit(req InitRequest) core.InitOutput {
 	runID := a.b.NewRunID()
 	out := core.InitOutput{Schema: 1, Command: "init", Run: runID, Status: "incomplete", Exit: 2,
@@ -369,7 +391,7 @@ func (a *App) RunInit(req InitRequest) core.InitOutput {
 		if ins.Present {
 			if xe := a.rollbackVerifiedInitJournal(ins); xe != nil {
 				out.Reasons = []string{xe.Code}
-				out.Gaps = append(out.Gaps, recoverGap(xe.Code, xe.Message, "事务日志已保留，修正冲突或外部修改后重新运行 xmochi init --recover；未覆盖外部新版本"))
+				out.Gaps = append(out.Gaps, recoverGap(xe.Code, xe.Message, recoverFailureNext(xe)))
 				return out
 			}
 			out.Recovered = true
