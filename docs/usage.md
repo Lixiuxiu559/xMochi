@@ -111,9 +111,9 @@ xmochi --json version
 - 当前版本等于最新正式版：`result="up_to_date"`，退出 0，不下载。
 - 当前版本更高：`result="local_newer"`，退出 0，不降级。
 - `dev` 或其他非语义版本：`incomparable_version`，退出 2，不发起网络请求也不替换文件（源码构建注入版本的方法见 [CONTRIBUTING.md](../CONTRIBUTING.md)）。
-- 不支持平台：`unsupported_platform`；无正式 Release：`no_release`；无匹配资产：`asset_unavailable`；校验和格式错误：`checksum_invalid`；SHA-256 不匹配：`checksum_mismatch`；下载失败：`download_failed`；归档无效：`invalid_asset`；替换失败：`replace_failed`；元数据失败：`release_fetch_failed`/`invalid_release`。上述失败均退出 2 并保留旧安装。
-- 更新成功 JSON 字段：`schema/command/run/status/exit/reasons/currentVersion/latestVersion/result/message`，并带 `asset/installedPath/checksum`；Windows 备份清理失败时带 `warning`。
-- POSIX 替换前备份并原子改名，校验失败回滚；Windows 先把运行中的旧文件改名备份，失败回滚，成功但旧备份无法删除时保留 `.xmochi-old-*` 并提示。
+- 不支持平台：`unsupported_platform`；无正式 Release：`no_release`；无匹配资产：`asset_unavailable`；校验和格式错误：`checksum_invalid`；SHA-256 不匹配：`checksum_mismatch`；下载失败：`download_failed`；归档无效：`invalid_asset`；替换失败：`replace_failed`；元数据失败：`release_fetch_failed`/`invalid_release`。上述失败均退出 2；安装脚本与替换前失败保持旧安装不变；替换后失败的处理分平台：POSIX 见下条，Windows 保持既有改名备份/回滚行为。
+- 更新成功 JSON 字段：`schema/command/run/status/exit/reasons/currentVersion/latestVersion/result/message`，并带 `asset/installedPath/checksum`。POSIX 备份清理失败时按随后磁盘探测结果返回 `warning`：确认残留给出实际保留路径；无法确认状态时说明无法确认并给出核对路径；确认已消失不返回 `warning`。Windows 备份清理失败时沿用既有 pending cleanup `warning`。
+- POSIX 替换前备份并原子改名：替换后内容校验、`Lstat` 元数据检查或权限检查失败均尝试回滚，仅回滚成功才提示 `previous binary restored`。回滚失败时探测备份与目标状态：仅确认备份为有效文件时才提示 `previous binary kept at <绝对路径>`；目标为常规文件或已缺失且 PATH 中存在可选系统工具 `perl`（内建 `rename` 等价于单次 rename(2)）时，给出经 POSIX shell 单引号字面引用、直接调用 `perl` 内建 `rename` 的精确目标路径单次重命名命令——不依赖 `mv` 前置目录判断、不使用 `mv`；目标在执行前或执行期间变成目录时真实 `rename` 失败且不移动备份，失败只作为恢复命令的退出状态、不退出调用者 shell。目标为目录、非常规文件或无法确认时不提供直接恢复命令，错误说明保留现场、核对备份/目标类型并先解决目录或目标冲突。若 `perl` 不可用或无法确认，则不回退到不安全 `mv`，保留备份并在错误/指引中给出备份绝对路径及人工核对/处理步骤（须使用精确目标路径的单次重命名，不能把备份移入目录）。确认备份缺失（ENOENT）时不称已保留也不提供恢复源；状态未知（如 EACCES）时不断言保留或删除，仅给出核对路径与步骤。正常成功只调用一次清理并按探测结果区分确认残留/确认消失/未知状态：确认残留 warning 给出路径，确认消失无 warning，未知状态 warning 明确无法确认并给出核对路径，不写成已保留或已删除。重试不会删除该保留备份，按提示恢复旧件后可再次更新。Windows 先把运行中的旧文件改名备份，失败回滚，成功但旧备份无法删除时保留 `.xmochi-old-*` 并提示；Windows 不具备上述 POSIX 三态探测、绝对路径或 `perl`/精确 rename 恢复契约。
 
 自动更新提示（不同于显式 `xmochi update`）：
 
@@ -124,7 +124,7 @@ xmochi --json version
 
 ### 卸载与清理
 
-- 二进制：删除安装目录内的 `xmochi`/`xmochi.exe`，以及 Windows 可能残留的 `.xmochi-old-*`；不需要删除整个安装父目录。
+- 二进制：删除安装目录内的 `xmochi`/`xmochi.exe`，以及可能残留的 `.xmochi-old-*`（POSIX 回滚失败、备份清理确认残留或状态未知时；Windows 旧文件占用时）；不需要删除整个安装父目录。
 - 状态目录（默认）：macOS `~/Library/Application Support/xmochi`；Linux `${XDG_CONFIG_HOME:-~/.config}/xmochi`；Windows `%APPDATA%\xmochi`。其中可能有多个项目的 trust/registry/sealed/plans/proposals/sonar/repos 与凭据，只删除目标项目对应条目，不要误删其他项目；凭据文件仅属主可读写。
 - 缓存目录（默认）：macOS `~/Library/Caches/xmochi`；Linux `${XDG_CACHE_HOME:-~/.cache}/xmochi`；Windows `%LOCALAPPDATA%\xmochi`。包含自动更新提示缓存与运行临时目录，可按需清理。
 - 封存回执文件为只读（POSIX 0444，Windows 只读属性）：清理前先恢复写权限（POSIX `chmod -R u+w <dir>`，Windows 清除只读属性），否则普通 `rm -rf`/`Remove-Item` 会留下残留。演示脚本使用独立临时目录并自动清理。
@@ -445,12 +445,12 @@ xmochi repo revoke
 | `remote_authorization_missing` / `remote_authorization_invalid` / `authorization_changed` / `binding_changed` / `trust_changed` / `trust_revoked` / `identity_changed` / `unsupported_coverage_format` | 自动授权/映射/绑定/信任在运行中失效或覆盖率附件格式未知；核对 `sonar status`/`auto.valid`、重新 `sonar authorize`/`sonar map` 或改用受支持的覆盖率 kind；未知格式阻断上传。 |
 | `remote_required` | 配置要求远端结果但本次未取得合格远端证据；检查绑定/凭据/Scanner/远端状态后重试，不把本地结果当作满足远端必检。 |
 | `repo_unavailable` / `repo_mismatch` / `repo_authorization_missing` | 当前目录不是可用注册 Worktree、与受信根不是同一仓库、或尚未 `repo authorize`；在原受信根确认 Git 注册关系并执行 `repo authorize`；独立 clone/复制目录不继承。 |
-| `incomparable_version` / `unsupported_platform` / `no_release` / `release_fetch_failed` / `invalid_release` / `asset_unavailable` / `download_failed` / `checksum_invalid` / `checksum_mismatch` / `invalid_asset` / `replace_failed` / `update_failed` | 显式 `update` 的版本不可比较/平台不支持/无正式 Release/下载或校验失败/替换失败；旧安装保留，检查网络或使用正式 Release 构建后重试；安装脚本失败同样保留旧安装。 |
+| `incomparable_version` / `unsupported_platform` / `no_release` / `release_fetch_failed` / `invalid_release` / `asset_unavailable` / `download_failed` / `checksum_invalid` / `checksum_mismatch` / `invalid_asset` / `replace_failed` / `update_failed` | 显式 `update` 的版本不可比较/平台不支持/无正式 Release/下载或校验失败/替换失败；替换前失败保持旧安装；POSIX 替换后失败尝试回滚，仅回滚成功提示已恢复；回滚失败按备份确认有效/缺失/未知三态提示（仅确认有效文件给出绝对路径与安全恢复步骤：PATH 有 `perl` 时给精确目标路径单次 rename 命令，缺少时保留备份并给人工核对/处理步骤而不回退不安全 `mv`；目标目录/未知不指导直接恢复），Windows 保持既有回滚与旧件路径提示；检查网络或使用正式 Release 构建后重试；安装脚本失败同样保留旧安装。 |
 
 ## 升级细则
 
 - 安装脚本：重跑 `install.sh`/`install.ps1` 即升级到最新正式 Release；校验和与归档校验通过后才替换。失败（下载/校验/归档/权限/占用）保留现有二进制。
-- 显式更新：`xmochi update` 只在最新正式版更高且校验通过时替换当前实际可执行路径；同步保存旧文件备份并在校验失败时回滚。Windows 更新运行中的自身时先改名旧文件；若成功但旧备份被占用无法删除，返回 `warning` 并保留 `.xmochi-old-*`，退出 `xmochi` 后手动删除。
+- 显式更新：`xmochi update` 只在最新正式版更高且校验通过时替换当前实际可执行路径。POSIX 同步保存旧文件备份，替换后内容/元数据/权限检查失败会尝试回滚，仅回滚成功提示已恢复旧件；回滚失败区分备份确认有效/确认缺失/无法确认：仅确认有效文件时给出备份绝对路径；目标为常规文件或已缺失且 PATH 中有 `perl` 时给出经 POSIX shell 单引号字面引用、调用 `perl` 内建 `rename` 的精确目标路径单次重命名命令（目标变为目录时真实 `rename` 失败、不移动备份，失败不退出调用者 shell；缺少 `perl` 时不提供不安全 `mv` 回退，保留备份并给人工核对/处理步骤），缺失时不提已保留且不给恢复源，未知时只给核对路径与步骤；目标为目录或目标状态无法确认时不引导直接恢复。正常成功仅清理本次备份一次，warning 按探测结果区分确认残留、确认消失（无 warning）与未知状态（说明无法确认并给核对路径，不写成已保留或已删除）。重试不会删除保留备份，按提示恢复旧件后可再次更新。**版本边界：由 v0.4.0 二进制发起的首次更新仍由 v0.4.0 内置旧逻辑执行，本修复仅在带修复版本已运行后生效。** Windows 更新运行中的自身时保持既有改名备份/回滚行为；成功但旧备份被占用无法删除时返回既有 pending cleanup `warning` 并保留 `.xmochi-old-*`，退出 `xmochi` 后手动删除（不适用上述 POSIX 三态探测、绝对路径或 `perl`/精确 rename 指引）。
 - 自动提示：交互模式每 24 小时最多查询一次公开 Release 元数据，不自动安装；关闭用 `XMOCHI_NO_UPDATE_CHECK=1`。缓存损坏/权限异常/网络失败均静默跳过，不影响原命令退出码与 stdout。
 - 状态兼容：升级不会改写已有 `trust.json`/`registry`/封存回执；若旧规则或旧回执绑定过时，按错误恢复重新执行取得当前证据。
 

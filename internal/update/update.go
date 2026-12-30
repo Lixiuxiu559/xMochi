@@ -16,6 +16,7 @@ import (
 	"net/http"
 	"net/url"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"runtime"
 	"strings"
@@ -565,11 +566,133 @@ func copyStagedFile(dir, pattern, src string, mode os.FileMode) (string, error) 
 	return path, nil
 }
 
+type updateOps struct {
+	lstat        func(string) (os.FileInfo, error)
+	rename       func(string, string) error
+	remove       func(string) error
+	removeBackup func(string) error
+	lookPath     func(string) (string, error)
+}
+
+func defaultUpdateOps() updateOps {
+	return updateOps{
+		lstat:        os.Lstat,
+		rename:       renameReplace,
+		remove:       os.Remove,
+		removeBackup: removeBackup,
+		lookPath:     exec.LookPath,
+	}
+}
+
+type pathKind int
+
+const (
+	pathMissing pathKind = iota
+	pathRegular
+	pathDirectory
+	pathNonRegular
+	pathUnknown
+)
+
+func inspectPath(path string, lstat func(string) (os.FileInfo, error)) (pathKind, error) {
+	fi, err := lstat(path)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return pathMissing, err
+		}
+		return pathUnknown, err
+	}
+	if fi == nil {
+		return pathUnknown, fmt.Errorf("missing file info")
+	}
+	if fi.IsDir() {
+		return pathDirectory, nil
+	}
+	if fi.Mode().IsRegular() && !isReparseOrSymlink(fi) {
+		return pathRegular, nil
+	}
+	return pathNonRegular, nil
+}
+
+func absolutePath(path string) string {
+	if abs, err := filepath.Abs(path); err == nil {
+		return abs
+	}
+	return path
+}
+
+func posixShellQuote(arg string) string {
+	return "'" + strings.ReplaceAll(arg, "'", "'\\''") + "'"
+}
+
+func safeRestoreCommand(backupPath, targetPath string) string {
+	script := `if (@ARGV != 2) { die "xmochi: recovery requires backup and target paths\n"; } my ($src, $dst) = @ARGV; rename($src, $dst) or die "xmochi: restore rename failed: $!\n";`
+	return fmt.Sprintf("perl -e %s -- %s %s", posixShellQuote(script), posixShellQuote(backupPath), posixShellQuote(targetPath))
+}
+
+func restorePreviousExecutable(target, backupPath, cause string, ops updateOps) error {
+	rerr := ops.rename(backupPath, target)
+	if rerr == nil {
+		return fmt.Errorf("%s (previous binary restored)", cause)
+	}
+	backupAbs := absolutePath(backupPath)
+	targetAbs := absolutePath(target)
+	backupKind, backupErr := inspectPath(backupPath, ops.lstat)
+	targetKind, targetErr := inspectPath(target, ops.lstat)
+	msg := fmt.Sprintf("%s; rollback failed: %v", cause, rerr)
+	switch backupKind {
+	case pathRegular:
+		msg += "; previous binary kept at " + backupAbs
+		switch targetKind {
+		case pathRegular, pathMissing:
+			lookPath := ops.lookPath
+			if lookPath == nil {
+				lookPath = exec.LookPath
+			}
+			if _, lerr := lookPath("perl"); lerr == nil {
+				msg += "; restore manually: " + safeRestoreCommand(backupAbs, targetAbs)
+			} else {
+				msg += fmt.Sprintf("; optional recovery tool \"perl\" is not available in PATH (%v); inspect the backup and target paths and restore the backup to the target path manually with an exact single-target rename (do not move it into a directory)", lerr)
+			}
+		case pathDirectory:
+			msg += fmt.Sprintf("; target %s is a directory; inspect the target and backup paths and resolve the directory conflict before restoring the backup manually", targetAbs)
+		case pathUnknown:
+			msg += fmt.Sprintf("; target %s state could not be confirmed (%v); inspect the target and backup paths before restoring the backup manually", targetAbs, targetErr)
+		default:
+			msg += fmt.Sprintf("; target %s is not a regular file; inspect the target and backup paths and resolve the target conflict before restoring the backup manually", targetAbs)
+		}
+	case pathMissing:
+		msg += fmt.Sprintf("; previous binary backup is missing at %s; no restore copy from this update is available", backupAbs)
+	case pathUnknown:
+		msg += fmt.Sprintf("; previous binary backup state could not be confirmed at %s (%v); inspect the backup and target paths before restoring", backupAbs, backupErr)
+	default:
+		msg += fmt.Sprintf("; previous binary backup at %s is not a regular file; inspect the backup and target paths before restoring", backupAbs)
+	}
+	return errors.New(msg)
+}
+
+func backupCleanupWarning(backupPath string, removeErr error, ops updateOps) string {
+	backupAbs := absolutePath(backupPath)
+	kind, inspectErr := inspectPath(backupPath, ops.lstat)
+	switch kind {
+	case pathMissing:
+		return ""
+	case pathUnknown:
+		return fmt.Sprintf("previous executable backup cleanup state is unknown: cannot confirm whether the file was removed at %s (remove error: %v; inspect error: %v); inspect this path manually", backupAbs, removeErr, inspectErr)
+	default:
+		return "previous executable backup could not be removed: " + backupAbs
+	}
+}
+
 func replaceExecutable(target string, data []byte, goos string) (string, error) {
+	return replaceExecutableWithOps(target, data, goos, defaultUpdateOps())
+}
+
+func replaceExecutableWithOps(target string, data []byte, goos string, ops updateOps) (string, error) {
 	if len(data) == 0 {
 		return "", fmt.Errorf("refusing to install an empty binary")
 	}
-	fi, err := os.Lstat(target)
+	fi, err := ops.lstat(target)
 	if err != nil {
 		return "", err
 	}
@@ -595,29 +718,25 @@ func replaceExecutable(target string, data []byte, goos string) (string, error) 
 	if err != nil {
 		return "", fmt.Errorf("backup current executable: %w", err)
 	}
-	defer os.Remove(backupPath)
-	if err := renameReplace(tmpPath, target); err != nil {
+	if err := ops.rename(tmpPath, target); err != nil {
+		if rerr := ops.remove(backupPath); rerr != nil && !errors.Is(rerr, os.ErrNotExist) {
+			return "", fmt.Errorf("replace executable: %v; cannot remove unused backup %s: %v", err, absolutePath(backupPath), rerr)
+		}
 		return "", fmt.Errorf("replace executable: %w", err)
 	}
 	if err := verifyFileContent(target, data); err != nil {
-		if rerr := renameReplace(backupPath, target); rerr != nil {
-			return "", fmt.Errorf("verify installed executable: %v; rollback failed: %v", err, rerr)
-		}
-		return "", fmt.Errorf("verify installed executable: %w (previous binary restored)", err)
+		return "", restorePreviousExecutable(target, backupPath, fmt.Sprintf("verify installed executable: %v", err), ops)
 	}
-	nfi, err := os.Lstat(target)
+	nfi, err := ops.lstat(target)
 	if err != nil {
-		return "", fmt.Errorf("cannot verify installed executable metadata: %w", err)
+		return "", restorePreviousExecutable(target, backupPath, fmt.Sprintf("cannot verify installed executable metadata: %v", err), ops)
 	}
 	if !executableModeMatches(nfi, oldMode) {
-		if rerr := renameReplace(backupPath, target); rerr != nil {
-			return "", fmt.Errorf("installed executable permissions changed; rollback failed: %v", rerr)
-		}
-		return "", fmt.Errorf("installed executable permissions changed (previous binary restored)")
+		return "", restorePreviousExecutable(target, backupPath, "installed executable permissions changed", ops)
 	}
 	warning := ""
-	if err := removeBackup(backupPath); err != nil {
-		warning = "previous executable backup could not be removed: " + backupPath
+	if err := ops.removeBackup(backupPath); err != nil {
+		warning = backupCleanupWarning(backupPath, err, ops)
 	}
 	return warning, nil
 }
@@ -661,6 +780,10 @@ func replaceExecutableWindows(target, tmpPath string, data []byte) (string, erro
 // and atomically replaces the currently running executable path when a newer
 // semantic version is available.
 func RunUpdate(opts Options) Outcome {
+	return runUpdateWithOps(opts, defaultUpdateOps())
+}
+
+func runUpdateWithOps(opts Options, ops updateOps) Outcome {
 	curRaw := opts.CurrentVersion
 	if curRaw == "" {
 		curRaw = core.Version
@@ -741,7 +864,7 @@ func RunUpdate(opts Options) Outcome {
 		out.Reason, out.Message = reasonOf(err)
 		return out
 	}
-	warning, err := replaceExecutable(target, binary, goos)
+	warning, err := replaceExecutableWithOps(target, binary, goos, ops)
 	if err != nil {
 		out.Reason = "replace_failed"
 		out.Message = err.Error()
