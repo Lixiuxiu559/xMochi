@@ -95,7 +95,7 @@ func (a *App) RunInitInteractive(req InitRequest, in io.Reader, out io.Writer) i
 		}
 		unlock, lerr := a.acquireStateSessionLock()
 		if lerr != nil {
-			fmt.Fprintf(out, "%s: %s\n未恢复或写入任何文件。\n", lerr.Code, lerr.Message)
+			fmt.Fprintf(out, "%s: %s\n未修改任何事务目标或事务日志（获取独占锁可能已创建/维护锁文件）。\n", lerr.Code, lerr.Message)
 			return 2
 		}
 		defer unlock()
@@ -104,18 +104,18 @@ func (a *App) RunInitInteractive(req InitRequest, in io.Reader, out io.Writer) i
 		// or unreadable journal.
 		ins2 := a.inspectPendingInitJournal()
 		if ins2.Err != nil {
-			fmt.Fprintf(out, "%s: %s\n锁内重新读取事务日志失败；未恢复未审阅内容、未修改任何文件（保留现场）。\n", ins2.Err.Code, ins2.Err.Message)
+			fmt.Fprintf(out, "%s: %s\n锁内重新读取事务日志失败；未恢复未审阅内容，未修改任何事务目标或事务日志（保留现场；获取独占锁可能已创建/维护锁文件）。\n", ins2.Err.Code, ins2.Err.Message)
 			return 2
 		}
 		if !ins2.Present {
-			fmt.Fprintln(out, "state_busy: 待恢复事务日志在展示确认后已消失（可能已由其他恢复/事务处理）；未恢复任何内容、未修改任何文件，请重新运行 xmochi init 查看当前状态。")
+			fmt.Fprintln(out, "state_busy: 待恢复事务日志在展示确认后已消失（可能已由其他恢复/事务处理）；未恢复任何内容，未修改任何事务目标或事务日志（获取独占锁可能已创建/维护锁文件），请重新运行 xmochi init 查看当前状态。")
 			return 2
 		}
 		if ins2.Digest != ins.Digest || !bytes.Equal(ins2.Raw, ins.Raw) {
-			fmt.Fprintln(out, "state_busy: 待恢复事务日志在展示确认后发生变化或被替换；拒绝恢复未审阅内容、未修改任何文件，请重新运行 xmochi init 并重新审阅。")
+			fmt.Fprintln(out, "state_busy: 待恢复事务日志在展示确认后发生变化或被替换；拒绝恢复未审阅内容，未修改任何事务目标或事务日志（获取独占锁可能已创建/维护锁文件），请重新运行 xmochi init 并重新审阅。")
 			return 2
 		}
-		if xe := a.recoverPendingInitTransactionLocked(); xe != nil {
+		if xe := a.rollbackVerifiedInitJournal(ins2); xe != nil {
 			fmt.Fprintf(out, "%s: %s\n", xe.Code, xe.Message)
 			return 2
 		}

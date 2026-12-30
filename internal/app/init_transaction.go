@@ -26,6 +26,12 @@ const initJournalMaxBytes = 16 << 20
 // observing exclusive state-root lock contention without sleeps.
 var initStateLockAttemptHook func(attempt int, busy bool)
 
+// initRecoveryBeforeApplyHook and initRecoveryBeforeCleanupHook are
+// package-internal deterministic test seams around the approved-journal
+// recovery boundary.
+var initRecoveryBeforeApplyHook func()
+var initRecoveryBeforeCleanupHook func()
+
 type initJournalStateFile struct {
 	Rel          string   `json:"rel"`
 	Existed      bool     `json:"existed"`
@@ -260,7 +266,9 @@ func (a *App) acquireStateSessionLock() (func(), *core.Error) {
 }
 
 // recoverPendingInitTransaction rolls back an interrupted interactive init
-// journal before a reader uses trust/registry/config state.
+// journal before a reader uses trust/registry/config state. It reads and
+// parses only once under the exclusive lock and executes that exact approved
+// journal object.
 func (a *App) recoverPendingInitTransaction() *core.Error {
 	raw, present, err := a.b.ReadStateFileRaw(initJournalRel)
 	if err != nil {
@@ -275,23 +283,73 @@ func (a *App) recoverPendingInitTransaction() *core.Error {
 		return core.NewError("state_busy", "初始化事务恢复无法获取共享状态根锁："+lerr.Message+"；拒绝在可能未完成的授权状态下继续")
 	}
 	defer unlock()
-	return a.recoverPendingInitTransactionLocked()
-}
-
-func (a *App) recoverPendingInitTransactionLocked() *core.Error {
-	raw, present, err := a.b.ReadStateFileRaw(initJournalRel)
-	if err != nil {
-		return core.NewError(errCode(err), "读取初始化事务日志失败："+err.Error())
+	ins := a.inspectPendingInitJournal()
+	if ins.Err != nil {
+		return ins.Err
 	}
-	if !present {
+	if !ins.Present {
 		return nil
 	}
-	j, xe := parseInitJournal(raw)
-	if xe != nil {
+	return a.rollbackVerifiedInitJournal(ins)
+}
+
+// verifyApprovedJournalStillCurrent re-checks that the on-disk journal is
+// still byte-for-byte the exact journal object approved under the lock. It
+// never parses or executes the current on-disk bytes; any modification,
+// replacement, disappearance or read failure aborts without using unreviewed
+// content.
+func (a *App) verifyApprovedJournalStillCurrent(ins initJournalInspection, beforeCleanup bool) *core.Error {
+	raw, present, err := a.b.ReadStateFileRaw(initJournalRel)
+	if err != nil {
+		if beforeCleanup {
+			return core.NewError("rollback_conflict", "事务日志在恢复清理前无法读取（"+errCode(err)+"）；事务目标已按已核准日志回滚，但当前日志未删除且未执行未审阅内容，请重新审阅处理")
+		}
+		return core.NewError("rollback_conflict", "待恢复事务日志在核准后、恢复执行前无法读取（"+errCode(err)+"）；拒绝执行未审阅内容，未修改任何事务目标或事务日志")
+	}
+	if !present {
+		if beforeCleanup {
+			return core.NewError("state_busy", "事务日志在恢复清理前已消失；事务目标已按已核准日志回滚，未删除或改写其他日志，请核对当前状态")
+		}
+		return core.NewError("state_busy", "待恢复事务日志在核准后、恢复执行前已消失；拒绝执行未审阅内容，未修改任何事务目标或事务日志")
+	}
+	if core.DigestBytes(raw) != ins.Digest || !bytes.Equal(raw, ins.Raw) {
+		if beforeCleanup {
+			return core.NewError("rollback_conflict", "事务日志在恢复清理前发生变化或被替换；事务目标已按已核准日志回滚，但当前新日志已保留且未删除，未执行未审阅日志内容，请重新审阅处理")
+		}
+		return core.NewError("rollback_conflict", "待恢复事务日志在核准后、恢复执行前发生变化或被替换；拒绝执行未审阅内容，未修改任何事务目标，当前新日志已保留且未删除")
+	}
+	return nil
+}
+
+// rollbackVerifiedInitJournal executes only the journal object that was
+// already read, parsed and approved under the state-root lock. On-disk bytes
+// are re-read solely to verify identity before applying targets and again
+// immediately before journal cleanup; they are never re-parsed or substituted
+// as recovery input.
+func (a *App) rollbackVerifiedInitJournal(ins initJournalInspection) *core.Error {
+	if ins.Err != nil || !ins.Present || ins.Journal == nil || len(ins.Raw) == 0 || ins.Digest == "" || ins.Digest != core.DigestBytes(ins.Raw) {
+		return core.NewError("state_busy", "待恢复事务日志未完成有效核准；拒绝执行恢复，未修改任何事务目标或事务日志")
+	}
+	if xe := a.verifyApprovedJournalStillCurrent(ins, false); xe != nil {
 		return xe
 	}
-	if xe := a.rollbackInitJournal(j); xe != nil {
+	if initRecoveryBeforeApplyHook != nil {
+		initRecoveryBeforeApplyHook()
+	}
+	if xe := a.verifyApprovedJournalStillCurrent(ins, false); xe != nil {
 		return xe
+	}
+	if xe := a.rollbackJournalTargets(ins.Journal); xe != nil {
+		return xe
+	}
+	if initRecoveryBeforeCleanupHook != nil {
+		initRecoveryBeforeCleanupHook()
+	}
+	if xe := a.verifyApprovedJournalStillCurrent(ins, true); xe != nil {
+		return xe
+	}
+	if err := a.b.RemoveStateFile(initJournalRel); err != nil {
+		return core.NewError("rollback_failed", "回滚完成但清理初始化事务日志失败（"+initJournalRel+"）："+err.Error())
 	}
 	return nil
 }
@@ -317,7 +375,7 @@ func (a *App) removeEmptyStateParents(rel string) {
 	a.b.RemoveEmptyDirs(dirs)
 }
 
-func (a *App) rollbackInitJournal(j *initJournal) *core.Error {
+func (a *App) rollbackJournalTargets(j *initJournal) *core.Error {
 	// Validate every target against the transaction's old/new bytes and modes
 	// before touching any file. If any target was externally modified or
 	// belongs to a newer transaction, keep the journal and report a conflict
@@ -449,9 +507,6 @@ func (a *App) rollbackInitJournal(j *initJournal) *core.Error {
 	}
 	if len(errs) > 0 {
 		return core.NewError("rollback_failed", "初始化事务回滚失败（事务日志保留于状态目录 "+initJournalRel+" 以便恢复）："+strings.Join(errs, "; "))
-	}
-	if err := a.b.RemoveStateFile(initJournalRel); err != nil {
-		return core.NewError("rollback_failed", "回滚完成但清理初始化事务日志失败（"+initJournalRel+"）："+err.Error())
 	}
 	return nil
 }
@@ -763,7 +818,9 @@ func (a *App) commitInteractiveInit(st *interactiveInitState, authRequired bool)
 		return nil
 	}
 	fail := func(code, msg string) *core.Error {
-		rbXE := a.rollbackInitJournal(j)
+		rbXE := a.rollbackVerifiedInitJournal(initJournalInspection{
+			Present: true, Journal: j, Raw: append([]byte{}, encodedJournal...), Digest: core.DigestBytes(encodedJournal),
+		})
 		if rbXE != nil {
 			if rbXE.Code == "rollback_conflict" {
 				return core.NewError("rollback_conflict", msg+"；"+rbXE.Message)

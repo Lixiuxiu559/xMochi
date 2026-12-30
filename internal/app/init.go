@@ -363,11 +363,11 @@ func (a *App) RunInit(req InitRequest) core.InitOutput {
 		ins := a.inspectPendingInitJournal()
 		if ins.Err != nil {
 			out.Reasons = []string{ins.Err.Code}
-			out.Gaps = append(out.Gaps, recoverGap(ins.Err.Code, ins.Err.Message+"；事务日志或状态目录无法读取/解析，保留现场未修改任何文件", "由维护者检查状态目录中的 "+initJournalRel+" 及其权限/类型后重试 xmochi init --recover；不会自动删除或改写日志"))
+			out.Gaps = append(out.Gaps, recoverGap(ins.Err.Code, ins.Err.Message+"；事务日志或状态目录无法读取/解析，保留现场，未修改任何事务目标或事务日志（获取独占锁可能已创建/维护锁文件）", "由维护者检查状态目录中的 "+initJournalRel+" 及其权限/类型后重试 xmochi init --recover；不会自动删除或改写日志"))
 			return out
 		}
 		if ins.Present {
-			if xe := a.recoverPendingInitTransactionLocked(); xe != nil {
+			if xe := a.rollbackVerifiedInitJournal(ins); xe != nil {
 				out.Reasons = []string{xe.Code}
 				out.Gaps = append(out.Gaps, recoverGap(xe.Code, xe.Message, "事务日志已保留，修正冲突或外部修改后重新运行 xmochi init --recover；未覆盖外部新版本"))
 				return out

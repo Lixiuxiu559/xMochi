@@ -554,7 +554,7 @@ func TestR4JournalWindowsObservableModeRecovery(t *testing.T) {
 	if xe != nil {
 		t.Fatal(xe)
 	}
-	if err := a.rollbackInitJournal(j); err != nil {
+	if err := a.rollbackVerifiedInitJournal(initJournalInspection{Present: true, Journal: j, Raw: journalBytes, Digest: core.DigestBytes(journalBytes)}); err != nil {
 		t.Fatalf("observable 0666 journal recovery should succeed: %v", err)
 	}
 	if _, err := os.Stat(cfgPath); !os.IsNotExist(err) {
@@ -574,7 +574,7 @@ func TestR4JournalWindowsObservableModeRecovery(t *testing.T) {
 	if xe != nil {
 		t.Fatal(xe)
 	}
-	if err := a.rollbackInitJournal(j2); err == nil || err.Code != "rollback_conflict" {
+	if err := a.rollbackVerifiedInitJournal(initJournalInspection{Present: true, Journal: j2, Raw: journalBytes2, Digest: core.DigestBytes(journalBytes2)}); err == nil || err.Code != "rollback_conflict" {
 		t.Fatalf("mode mismatch must conflict rather than overwrite: %v", err)
 	}
 	if _, err := os.Stat(filepath.Join(state, initJournalRel)); err != nil {
@@ -780,5 +780,187 @@ func TestR4WindowsNativeTransactionRollbackAndCrashRecovery(t *testing.T) {
 	res := a.RunCheck(CheckRequest{Mode: "full"})
 	if res.Exit != 0 || len(res.Items) != 1 || res.Items[0].Source != "executed" {
 		t.Fatalf("Windows check after recovery failed: %+v", res)
+	}
+}
+
+func TestR4R3bApprovedJournalObjectBindingAndCleanupGuard(t *testing.T) {
+	makeCrash := func(t *testing.T, project string) (string, *App, *adapter.Env, string, string, []byte) {
+		t.Helper()
+		root, a, env := newGoFormatTestAppInternal(t)
+		initInteractiveCommitCrashHook = func(rel string) bool { return rel == "trust.json" }
+		var out bytes.Buffer
+		func() {
+			defer func() { _ = recover() }()
+			_ = a.RunInitInteractive(InitRequest{}, strings.NewReader("y\n"), &out)
+		}()
+		initInteractiveCommitCrashHook = nil
+		cfgPath := filepath.Join(root, ".xmochi", "project.json")
+		journalPath := filepath.Join(env.StateDir, initJournalRel)
+		return root, a, env, cfgPath, journalPath, mustReadFileApp(t, journalPath)
+	}
+	makeReplacement := func(t *testing.T, tag string) (string, []byte) {
+		t.Helper()
+		base, _ := filepath.EvalSymlinks(t.TempDir())
+		rootB := filepath.Join(base, "replacement-"+tag)
+		newB := []byte("{\"schema\":1,\"project\":\"replacement-" + tag + "\",\"modules\":[],\"checks\":[]}\n")
+		cfgB := filepath.Join(rootB, ".xmochi", "project.json")
+		writeTestFile(t, cfgB, string(newB), 0o644)
+		doc := map[string]any{
+			"schema": 1, "root": rootB, "configRel": ".xmochi/project.json",
+			"configExisted": false, "configMode": 0, "configData": nil,
+			"configChanged": true, "configNewData": base64.StdEncoding.EncodeToString(newB),
+			"configNewMode": 0o644, "configDirsExisted": []string{}, "stateFiles": []any{},
+		}
+		b, _ := json.MarshalIndent(doc, "", "  ")
+		b = append(b, '\n')
+		return cfgB, b
+	}
+	t.Cleanup(func() {
+		initRecoveryBeforeApplyHook = nil
+		initRecoveryBeforeCleanupHook = nil
+		initInteractiveCommitCrashHook = nil
+		initInteractiveAfterWriteHook = nil
+	})
+
+	// 1) TTY consent: journal replaced after lock approval but before recovery
+	// execution must not execute replacement content or touch targets/journal.
+	_, aA, _, cfgA, journalA, origA := makeCrash(t, "tty-replace")
+	cfgB, replB := makeReplacement(t, "tty")
+	beforeCfgA := mustReadFileApp(t, cfgA)
+	beforeCfgB := mustReadFileApp(t, cfgB)
+	initRecoveryBeforeApplyHook = func() { writeTestFile(t, journalA, string(replB), 0o600) }
+	var out bytes.Buffer
+	code := aA.RunInitInteractive(InitRequest{}, strings.NewReader("y\n"), &out)
+	if code != 2 || !strings.Contains(out.String(), "恢复执行前发生变化或被替换") || !strings.Contains(out.String(), "拒绝执行未审阅") {
+		t.Fatalf("TTY before-apply journal replacement must abort clearly: code=%d out=%s", code, out.String())
+	}
+	if !bytes.Equal(beforeCfgA, mustReadFileApp(t, cfgA)) || !bytes.Equal(beforeCfgB, mustReadFileApp(t, cfgB)) {
+		t.Fatal("before-apply replacement must not modify approved or replacement targets")
+	}
+	if !bytes.Equal(replB, mustReadFileApp(t, journalA)) {
+		t.Fatal("before-apply replacement must preserve new journal bytes, not delete/replace them")
+	}
+	initRecoveryBeforeApplyHook = nil
+	writeTestFile(t, journalA, string(origA), 0o600)
+
+	// 2) TTY consent: journal disappears before recovery execution.
+	_, aA2, _, cfgA2, journalA2, _ := makeCrash(t, "tty-delete")
+	beforeCfgA2 := mustReadFileApp(t, cfgA2)
+	initRecoveryBeforeApplyHook = func() { _ = os.Remove(journalA2) }
+	out.Reset()
+	code = aA2.RunInitInteractive(InitRequest{}, strings.NewReader("y\n"), &out)
+	if code != 2 || !strings.Contains(out.String(), "恢复执行前已消失") {
+		t.Fatalf("TTY before-apply journal disappearance must abort clearly: code=%d out=%s", code, out.String())
+	}
+	if !bytes.Equal(beforeCfgA2, mustReadFileApp(t, cfgA2)) {
+		t.Fatal("before-apply disappearance must not modify targets")
+	}
+	if _, err := os.Stat(journalA2); !os.IsNotExist(err) {
+		t.Fatal("before-apply disappearance must not recreate/modify journal")
+	}
+	initRecoveryBeforeApplyHook = nil
+
+	// 3) Explicit --recover: same replacement before recovery execution.
+	rootA3, aA3, _, cfgA3, journalA3, origA3 := makeCrash(t, "recover-replace")
+	_ = rootA3
+	cfgB3, replB3 := makeReplacement(t, "recover")
+	beforeCfgA3 := mustReadFileApp(t, cfgA3)
+	beforeCfgB3 := mustReadFileApp(t, cfgB3)
+	initRecoveryBeforeApplyHook = func() { writeTestFile(t, journalA3, string(replB3), 0o600) }
+	rec := aA3.RunInit(InitRequest{Recover: true})
+	if rec.Exit != 2 || len(rec.Reasons) == 0 || rec.Reasons[0] != "rollback_conflict" || rec.Recovered {
+		t.Fatalf("explicit --recover before-apply replacement must fail rollback_conflict: %+v", rec)
+	}
+	if !bytes.Equal(beforeCfgA3, mustReadFileApp(t, cfgA3)) || !bytes.Equal(beforeCfgB3, mustReadFileApp(t, cfgB3)) {
+		t.Fatal("explicit --recover replacement must not modify any target")
+	}
+	if !bytes.Equal(replB3, mustReadFileApp(t, journalA3)) {
+		t.Fatal("explicit --recover replacement must preserve new journal")
+	}
+	initRecoveryBeforeApplyHook = nil
+	writeTestFile(t, journalA3, string(origA3), 0o600)
+	// Normal same explicit --recover succeeds after hooks removed.
+	rec = aA3.RunInit(InitRequest{Recover: true})
+	if rec.Exit != 0 || !rec.Recovered {
+		t.Fatalf("explicit --recover normal success failed: %+v", rec)
+	}
+	if _, err := os.Stat(journalA3); !os.IsNotExist(err) {
+		t.Fatal("normal explicit --recover must remove approved journal")
+	}
+
+	// 4) Explicit --recover: journal disappears before execution.
+	_, aA4, _, cfgA4, journalA4, _ := makeCrash(t, "recover-delete")
+	beforeCfgA4 := mustReadFileApp(t, cfgA4)
+	initRecoveryBeforeApplyHook = func() { _ = os.Remove(journalA4) }
+	rec = aA4.RunInit(InitRequest{Recover: true})
+	if rec.Exit != 2 || len(rec.Reasons) == 0 || rec.Reasons[0] != "state_busy" || rec.Recovered {
+		t.Fatalf("explicit --recover disappearance must fail state_busy: %+v", rec)
+	}
+	if !bytes.Equal(beforeCfgA4, mustReadFileApp(t, cfgA4)) {
+		t.Fatal("explicit --recover disappearance must not modify targets")
+	}
+	initRecoveryBeforeApplyHook = nil
+
+	// 5) Cleanup guard: approved targets are rolled back, but journal is
+	// replaced immediately before cleanup. New journal must be preserved and
+	// reported, never deleted, and replacement content never executed.
+	_, aA5, env5, cfgA5, journalA5, _ := makeCrash(t, "cleanup-replace")
+	trustA5 := filepath.Join(env5.StateDir, "trust.json")
+	cfgB5, replB5 := makeReplacement(t, "cleanup")
+	beforeCfgB5 := mustReadFileApp(t, cfgB5)
+	initRecoveryBeforeCleanupHook = func() { writeTestFile(t, journalA5, string(replB5), 0o600) }
+	rec = aA5.RunInit(InitRequest{Recover: true})
+	if rec.Exit != 2 || len(rec.Reasons) == 0 || rec.Reasons[0] != "rollback_conflict" || rec.Recovered {
+		t.Fatalf("cleanup replacement must fail rollback_conflict: %+v", rec)
+	}
+	if !bytes.Contains([]byte(rec.Gaps[0].Reason), []byte("事务目标已按已核准日志回滚")) || !bytes.Contains([]byte(rec.Gaps[0].Reason), []byte("新日志已保留且未删除")) {
+		t.Fatalf("cleanup replacement error must report rollback done + new journal preserved: %+v", rec.Gaps)
+	}
+	if _, err := os.Stat(cfgA5); !os.IsNotExist(err) {
+		t.Fatalf("approved targets should be rolled back before cleanup conflict: %v", err)
+	}
+	if _, err := os.Stat(trustA5); !os.IsNotExist(err) {
+		t.Fatalf("approved trust target should be rolled back before cleanup conflict: %v", err)
+	}
+	if !bytes.Equal(replB5, mustReadFileApp(t, journalA5)) {
+		t.Fatal("cleanup replacement must preserve new journal bytes and never delete it")
+	}
+	if !bytes.Equal(beforeCfgB5, mustReadFileApp(t, cfgB5)) {
+		t.Fatal("cleanup replacement must not execute replacement journal content")
+	}
+	initRecoveryBeforeCleanupHook = nil
+
+	// 6) Cleanup guard: journal disappears before cleanup; targets rolled back
+	// per approved journal and clear disappearance error reported.
+	_, aA6, env6, cfgA6, journalA6, _ := makeCrash(t, "cleanup-delete")
+	trustA6 := filepath.Join(env6.StateDir, "trust.json")
+	initRecoveryBeforeCleanupHook = func() { _ = os.Remove(journalA6) }
+	rec = aA6.RunInit(InitRequest{Recover: true})
+	if rec.Exit != 2 || len(rec.Reasons) == 0 || rec.Reasons[0] != "state_busy" || rec.Recovered ||
+		!strings.Contains(rec.Gaps[0].Reason, "清理前已消失") || !strings.Contains(rec.Gaps[0].Reason, "事务目标已按已核准日志回滚") {
+		t.Fatalf("cleanup disappearance must report rolled-back targets and state_busy: %+v", rec)
+	}
+	if _, err := os.Stat(cfgA6); !os.IsNotExist(err) {
+		t.Fatalf("approved config target should be rolled back: %v", err)
+	}
+	if _, err := os.Stat(trustA6); !os.IsNotExist(err) {
+		t.Fatalf("approved trust target should be rolled back: %v", err)
+	}
+	initRecoveryBeforeCleanupHook = nil
+
+	// 7) Explicit recover error wording must not claim "未修改任何文件".
+	_, aA7, _, _, journalA7, _ := makeCrash(t, "wording")
+	if err := os.RemoveAll(journalA7); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(journalA7, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	rec = aA7.RunInit(InitRequest{Recover: true})
+	if rec.Exit != 2 || len(rec.Gaps) == 0 {
+		t.Fatalf("wording fixture should fail: %+v", rec)
+	}
+	if strings.Contains(rec.Gaps[0].Reason, "未修改任何文件") || !strings.Contains(rec.Gaps[0].Reason, "未修改任何事务目标或事务日志") {
+		t.Fatalf("explicit recover error wording must be scoped to targets/journal: %s", rec.Gaps[0].Reason)
 	}
 }
