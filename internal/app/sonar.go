@@ -108,7 +108,7 @@ func (a *App) RunSonar(sub string, args []string, runID string) map[string]any {
 		if !ok {
 			return a.sonarError(runID, nil, "invalid_target")
 		}
-		unlock, err := a.b.AcquireLock("sonar")
+		unlock, err := a.acquireStateLockWait("sonar")
 		if err != nil {
 			return a.sonarError(runID, nil, errCode(err))
 		}
@@ -150,7 +150,7 @@ func (a *App) RunSonar(sub string, args []string, runID string) map[string]any {
 			return a.sonarError(runID, nil, "usage_error")
 		}
 		id := args[0]
-		unlock, err := a.b.AcquireLock("sonar")
+		unlock, err := a.acquireStateLockWait("sonar")
 		if err != nil {
 			return a.sonarError(runID, nil, errCode(err))
 		}
@@ -188,7 +188,7 @@ func (a *App) RunSonar(sub string, args []string, runID string) map[string]any {
 		if !ok {
 			return a.sonarError(runID, projectOptPtr(projectOpt), "config_missing")
 		}
-		unlock, err := a.b.AcquireLock("sonar")
+		unlock, err := a.acquireStateLockWait("sonar")
 		if err != nil {
 			return a.sonarError(runID, projPtr, errCode(err))
 		}
@@ -255,7 +255,7 @@ func (a *App) RunSonar(sub string, args []string, runID string) map[string]any {
 		if !ok {
 			return a.sonarError(runID, projectOptPtr(projectOpt), "config_missing")
 		}
-		unlock, err := a.b.AcquireLock("sonar")
+		unlock, err := a.acquireStateLockWait("sonar")
 		if err != nil {
 			return a.sonarError(runID, projPtr, errCode(err))
 		}
@@ -278,6 +278,295 @@ func (a *App) RunSonar(sub string, args []string, runID string) map[string]any {
 			"binding": map[string]any{"project": project, "revision": rev, "service": nil, "key": nil},
 			"remote":  core.RemoteStatus{State: "unbound", Service: nil, Key: nil, BindingRevision: &rev, TrustRevision: nil, Reasons: []string{"unbound"}, ObservedAt: nil, ValidUntil: nil},
 		}
+	case "authorize":
+		if len(args) != 1 || strings.HasPrefix(args[0], "--") || args[0] == "" {
+			return a.sonarError(runID, nil, "usage_error")
+		}
+		project, projPtr, ok := a.projectFromConfig(runID)
+		if !ok {
+			return a.sonarError(runID, projectOptPtr(projectOpt), "config_missing")
+		}
+		root := a.b.Root()
+		unlock, err := a.acquireStateLockWait("sonar")
+		if err != nil {
+			return a.sonarError(runID, projPtr, errCode(err))
+		}
+		defer unlock()
+		cfg, _, cpresent, cerrCfg := a.b.ReadConfig(root)
+		if cerrCfg != nil || !cpresent || cfg == nil {
+			return a.sonarError(runID, projPtr, "config_missing")
+		}
+		trust, _, tpresent, terr := a.b.ReadTrust()
+		if terr != nil || !tpresent || trust == nil {
+			return a.sonarError(runID, projPtr, "untrusted_command")
+		}
+		tp, tok := trust.Projects[project]
+		if !tok {
+			return a.sonarError(runID, projPtr, "untrusted_command")
+		}
+		effectiveTP, share, effReason := a.effectiveTrustForRoot(project, root, cfg, &tp)
+		if effReason != "" || effectiveTP == nil {
+			return a.sonarError(runID, projPtr, "untrusted_command")
+		}
+		binding, br := a.bindingSnapshot(project)
+		if binding.Unverified {
+			return a.sonarError(runID, projPtr, "binding_unverified")
+		}
+		if binding.Ambiguous {
+			return a.sonarError(runID, projPtr, "ambiguous_target")
+		}
+		if br == nil || !br.Exists || br.Service == nil || br.Key == nil || *br.Service == "" || *br.Key == "" || br.Revision <= 0 {
+			return a.sonarError(runID, projPtr, "unbound")
+		}
+		serviceID, key := *br.Service, *br.Key
+		reg, _, _, rerr := a.b.ReadServices()
+		if rerr != nil {
+			return a.sonarError(runID, projPtr, "trust_unverified")
+		}
+		var svc *core.ServiceRecord
+		for i := range reg.Services {
+			if reg.Services[i].ID == serviceID {
+				cp := reg.Services[i]
+				svc = &cp
+				break
+			}
+		}
+		if svc == nil || !svc.Trusted || svc.Revoked {
+			return a.sonarError(runID, projPtr, "trust_missing")
+		}
+		normOrigin, normPath, valid := normalizeOrigin(svc.Origin + svc.Path)
+		if !valid || normOrigin != svc.Origin || normPath != svc.Path {
+			return a.sonarError(runID, projPtr, "trust_unverified")
+		}
+		scanner, scannerDigest, sreason := scannerFingerprint(args[0])
+		if sreason != "" {
+			return a.sonarError(runID, projPtr, sreason)
+		}
+		old, oerr := a.b.ReadAutoAuthorization(project)
+		if oerr != nil {
+			return a.sonarError(runID, projPtr, errCode(oerr))
+		}
+		repoAuthRev := 0
+		repoCommonDir, repoIdentity := "", ""
+		if repoRec, rperr := a.b.ReadRepoAuthorization(project); rperr != nil {
+			return a.sonarError(runID, projPtr, errCode(rperr))
+		} else if repoRec != nil {
+			if !repoRec.Enabled || repoRec.Project != project || canonicalPath(repoRec.Root) != canonicalPath(tp.Root) {
+				return a.sonarError(runID, projPtr, "authorization_changed")
+			}
+			cur, cr := a.b.WorktreeRepoIdentity(root)
+			pri, pr := a.b.WorktreeRepoIdentity(tp.Root)
+			if cr != "" || pr != "" || cur == nil || pri == nil ||
+				cur.RepoIdentity != repoRec.RepoIdentity || cur.CommonDir != repoRec.RepoCommonDir ||
+				pri.RepoIdentity != repoRec.RepoIdentity || pri.CommonDir != repoRec.RepoCommonDir {
+				return a.sonarError(runID, projPtr, "untrusted_command")
+			}
+			repoAuthRev = repoRec.Revision
+			repoCommonDir, repoIdentity = repoRec.RepoCommonDir, repoRec.RepoIdentity
+		}
+		rev := 1
+		if old != nil {
+			rev = old.Revision + 1
+		}
+		rec := &core.AutoScanAuthorization{
+			Schema: 1, Project: project, Root: canonicalPath(tp.Root), Service: serviceID, Key: key,
+			BindingRevision: br.Revision, TrustRevision: svc.Revision,
+			Scanner: scanner, ScannerDigest: scannerDigest,
+			Enabled: true, Revision: rev,
+			RepoCommonDir: repoCommonDir, RepoIdentity: repoIdentity, RepoAuthRevision: repoAuthRev,
+			Mappings: []core.AutoEquivalenceMapping{},
+		}
+		_ = effectiveTP
+		if werr := a.b.WriteAutoAuthorization(rec); werr != nil {
+			return a.sonarError(runID, projPtr, "state_error")
+		}
+		return map[string]any{
+			"schema": 1, "command": "sonar", "run": runID, "project": project,
+			"status": "pass", "exit": 0, "reasons": []string{},
+			"authorization": map[string]any{
+				"project": project, "root": rec.Root, "service": serviceID, "key": key,
+				"bindingRevision": rec.BindingRevision, "trustRevision": rec.TrustRevision,
+				"scanner": scanner, "scannerDigest": scannerDigest, "revision": rev, "enabled": true,
+				"mappings": []any{}, "repoShared": share != nil && share.Shared,
+				"repoAuthRevision": repoAuthRev, "repoIdentity": repoIdentity,
+			},
+			"normalCheck": map[string]any{
+				"uploads": true, "maxUploadsPerCheck": 1,
+				"project": project, "service": serviceID, "key": key, "scanner": scanner,
+				"meaning": "普通 check 与 --recheck 在本机受信策略有效且此授权仍匹配时，将自动执行一次 SonarScanner 上传与同次门禁回读；仅明确映射且本次证据等价的纯项目整体单指标阈值分项会跳过本地执行，其余本地检查照常执行。",
+			},
+		}
+	case "unauthorize":
+		if len(args) != 0 {
+			return a.sonarError(runID, nil, "usage_error")
+		}
+		project, projPtr, ok := a.projectFromConfig(runID)
+		if !ok {
+			return a.sonarError(runID, projectOptPtr(projectOpt), "config_missing")
+		}
+		unlock, err := a.acquireStateLockWait("sonar")
+		if err != nil {
+			return a.sonarError(runID, projPtr, errCode(err))
+		}
+		defer unlock()
+		rec, rerr := a.b.ReadAutoAuthorization(project)
+		if rerr != nil {
+			return a.sonarError(runID, projPtr, errCode(rerr))
+		}
+		if rec == nil {
+			return a.sonarError(runID, projPtr, "remote_authorization_missing")
+		}
+		rec.Enabled = false
+		rec.Revision++
+		rec.Mappings = []core.AutoEquivalenceMapping{}
+		if werr := a.b.WriteAutoAuthorization(rec); werr != nil {
+			return a.sonarError(runID, projPtr, "state_error")
+		}
+		return map[string]any{
+			"schema": 1, "command": "sonar", "run": runID, "project": project,
+			"status": "pass", "exit": 0, "reasons": []string{}, "revoked": project,
+			"authorization": map[string]any{
+				"project": project, "root": rec.Root, "service": rec.Service, "key": rec.Key,
+				"scanner": rec.Scanner, "revision": rec.Revision, "enabled": false, "mappings": []any{},
+			},
+			"normalCheck": map[string]any{"uploads": false, "maxUploadsPerCheck": 0, "meaning": "自动远端授权已关闭；普通 check 不再上传，旧自动回执因授权摘要变化不再可复用；显式 --remote-scan 入口保持不变。"},
+		}
+	case "map":
+		if len(args) != 3 || strings.HasPrefix(args[0], "--") || strings.HasPrefix(args[1], "--") || args[2] == "" {
+			return a.sonarError(runID, nil, "usage_error")
+		}
+		checkID, metricKey, unit := args[0], args[1], args[2]
+		if !sonarMetricKeyValid(metricKey) {
+			return a.sonarError(runID, nil, "invalid_target")
+		}
+		project, projPtr, ok := a.projectFromConfig(runID)
+		if !ok {
+			return a.sonarError(runID, projectOptPtr(projectOpt), "config_missing")
+		}
+		root := a.b.Root()
+		cfg, _, present, cerr := a.b.ReadConfig(root)
+		if cerr != nil || !present || cfg == nil {
+			return a.sonarError(runID, projPtr, "config_missing")
+		}
+		trust, _, tpresent, terr := a.b.ReadTrust()
+		if terr != nil || !tpresent || trust == nil {
+			return a.sonarError(runID, projPtr, "untrusted_command")
+		}
+		tp, tok := trust.Projects[project]
+		if !tok {
+			return a.sonarError(runID, projPtr, "untrusted_command")
+		}
+		effectiveTP, _, effReason := a.effectiveTrustForRoot(project, root, cfg, &tp)
+		if effReason != "" || effectiveTP == nil {
+			return a.sonarError(runID, projPtr, "untrusted_command")
+		}
+		snap, serr := a.b.CaptureWorkspace(root)
+		if serr != nil || snap == nil {
+			return a.sonarError(runID, projPtr, "snapshot_error")
+		}
+		var chk *core.Check
+		for i := range cfg.Checks {
+			if cfg.Checks[i].ID == checkID {
+				cp := cfg.Checks[i]
+				chk = &cp
+				break
+			}
+		}
+		if chk == nil {
+			return a.sonarError(runID, projPtr, "unknown_check")
+		}
+		rc := resolveCheckPolicy(root, cfg, effectiveTP, *chk, snap)
+		metric, limit, prec, shapeOK := equivalenceCheckShape(*chk, rc)
+		if !shapeOK {
+			return a.sonarError(runID, projPtr, "ineligible_check")
+		}
+		if unit != metric.Unit {
+			return a.sonarError(runID, projPtr, "invalid_target")
+		}
+		semantic := equivalenceSemanticDigest(project, *chk, rc)
+		if semantic == "" {
+			return a.sonarError(runID, projPtr, "state_error")
+		}
+		unlock, err := a.acquireStateLockWait("sonar")
+		if err != nil {
+			return a.sonarError(runID, projPtr, errCode(err))
+		}
+		defer unlock()
+		rec, rerr := a.b.ReadAutoAuthorization(project)
+		if rerr != nil {
+			return a.sonarError(runID, projPtr, errCode(rerr))
+		}
+		if rec == nil || !rec.Enabled {
+			return a.sonarError(runID, projPtr, "remote_authorization_missing")
+		}
+		if _, vreason := a.validateAutoAuthorizationIdentity(project, root, rec, true, nil); vreason != "" {
+			return a.sonarError(runID, projPtr, vreason)
+		}
+		mapping := core.AutoEquivalenceMapping{
+			Check: checkID, SemanticDigest: semantic, MetricName: metric.Name,
+			SonarMetricKey: metricKey, Unit: metric.Unit, Precision: prec,
+			Scope: "project", AuthorizationRevision: rec.Revision,
+		}
+		found := false
+		for i := range rec.Mappings {
+			if rec.Mappings[i].Check == checkID {
+				rec.Mappings[i] = mapping
+				found = true
+				break
+			}
+		}
+		if !found {
+			rec.Mappings = append(rec.Mappings, mapping)
+		}
+		if werr := a.b.WriteAutoAuthorization(rec); werr != nil {
+			return a.sonarError(runID, projPtr, "state_error")
+		}
+		return map[string]any{
+			"schema": 1, "command": "sonar", "run": runID, "project": project,
+			"status": "pass", "exit": 0, "reasons": []string{},
+			"mapping": map[string]any{
+				"check": checkID, "metricName": metric.Name, "sonarMetricKey": metricKey,
+				"unit": metric.Unit, "precision": prec, "limit": limit, "scope": "project",
+				"semanticDigest": semantic, "authorizationRevision": rec.Revision,
+			},
+			"authorizationRevision": rec.Revision,
+		}
+	case "unmap":
+		if len(args) != 1 || strings.HasPrefix(args[0], "--") || args[0] == "" {
+			return a.sonarError(runID, nil, "usage_error")
+		}
+		checkID := args[0]
+		project, projPtr, ok := a.projectFromConfig(runID)
+		if !ok {
+			return a.sonarError(runID, projectOptPtr(projectOpt), "config_missing")
+		}
+		unlock, err := a.acquireStateLockWait("sonar")
+		if err != nil {
+			return a.sonarError(runID, projPtr, errCode(err))
+		}
+		defer unlock()
+		rec, rerr := a.b.ReadAutoAuthorization(project)
+		if rerr != nil {
+			return a.sonarError(runID, projPtr, errCode(rerr))
+		}
+		if rec == nil {
+			return a.sonarError(runID, projPtr, "remote_authorization_missing")
+		}
+		outMappings := make([]core.AutoEquivalenceMapping, 0, len(rec.Mappings))
+		for _, m := range rec.Mappings {
+			if m.Check != checkID {
+				outMappings = append(outMappings, m)
+			}
+		}
+		rec.Mappings = outMappings
+		if werr := a.b.WriteAutoAuthorization(rec); werr != nil {
+			return a.sonarError(runID, projPtr, "state_error")
+		}
+		return map[string]any{
+			"schema": 1, "command": "sonar", "run": runID, "project": project,
+			"status": "pass", "exit": 0, "reasons": []string{}, "unmapped": checkID,
+			"authorizationRevision": rec.Revision,
+		}
 	case "status":
 		if len(args) != 0 {
 			return a.sonarError(runID, nil, "usage_error")
@@ -291,9 +580,36 @@ func (a *App) RunSonar(sub string, args []string, runID string) map[string]any {
 			project = p
 		}
 		remote := a.resolveProjectRemote(project)
+		autoInfo := map[string]any{"configured": false, "enabled": false, "valid": false}
+		if rec, rerr := a.b.ReadAutoAuthorization(project); rerr == nil && rec != nil {
+			vreason := ""
+			if rec.Enabled {
+				if _, vr := a.validateAutoAuthorizationIdentity(project, a.b.Root(), rec, false, nil); vr == "" {
+					_, vr2 := a.validateAutoAuthorizationIdentity(project, a.b.Root(), rec, true, nil)
+					vreason = vr2
+				} else {
+					vreason = vr
+				}
+			}
+			mappings := make([]map[string]any, 0, len(rec.Mappings))
+			for _, m := range rec.Mappings {
+				mappings = append(mappings, map[string]any{
+					"check": m.Check, "metricName": m.MetricName, "sonarMetricKey": m.SonarMetricKey,
+					"unit": m.Unit, "precision": m.Precision, "scope": m.Scope,
+					"semanticDigest": m.SemanticDigest, "authorizationRevision": m.AuthorizationRevision,
+				})
+			}
+			autoInfo = map[string]any{
+				"configured": true, "enabled": rec.Enabled, "valid": rec.Enabled && vreason == "",
+				"reason": vreason, "revision": rec.Revision, "service": rec.Service, "key": rec.Key,
+				"scanner": rec.Scanner, "scannerDigest": rec.ScannerDigest,
+				"bindingRevision": rec.BindingRevision, "trustRevision": rec.TrustRevision,
+				"mappings": mappings,
+			}
+		}
 		return map[string]any{
 			"schema": 1, "command": "sonar", "run": runID, "project": project,
-			"status": "pass", "exit": 0, "reasons": []string{}, "remote": remote,
+			"status": "pass", "exit": 0, "reasons": []string{}, "remote": remote, "auto": autoInfo,
 		}
 	default:
 		return a.sonarError(runID, nil, "usage_error")

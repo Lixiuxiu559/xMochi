@@ -314,7 +314,7 @@ func ParseConfig(raw []byte) (*core.Config, *XError) {
 	if e != nil {
 		return nil, fromSJ(e)
 	}
-	if xe := requireKeys(o, "$", []string{"schema", "project", "target", "modules", "checks"}, []string{"schema", "project", "modules", "checks"}); xe != nil {
+	if xe := requireKeys(o, "$", []string{"schema", "project", "target", "modules", "checks", "sonar"}, []string{"schema", "project", "modules", "checks"}); xe != nil {
 		return nil, xe
 	}
 	schema, _, xe := getInt(o, "schema", "$", true)
@@ -339,11 +339,33 @@ func ParseConfig(raw []byte) (*core.Config, *XError) {
 		// An empty declared target cannot resolve; keep it as a value so default
 		// scope can report missing_target, matching strict config semantics.
 	}
+	var publicSonar *core.PublicSonarTarget
+	if sv, ok := o["sonar"]; ok {
+		so, e := sj.AsObject(sv, "$.sonar")
+		if e != nil {
+			return nil, fromSJ(e)
+		}
+		if xe := requireKeys(so, "$.sonar", []string{"service", "key"}, []string{"service", "key"}); xe != nil {
+			return nil, xe
+		}
+		service, e := sj.AsString(so["service"], "$.sonar.service")
+		if e != nil {
+			return nil, fromSJ(e)
+		}
+		key, e := sj.AsString(so["key"], "$.sonar.key")
+		if e != nil {
+			return nil, fromSJ(e)
+		}
+		if !SafeSegment(service) || !SafeSegment(key) {
+			return nil, xerr("invalid_value", "public sonar service/key invalid")
+		}
+		publicSonar = &core.PublicSonarTarget{Service: service, Key: key}
+	}
 	rawMods, e := sj.AsArray(o["modules"], "$.modules")
 	if e != nil {
 		return nil, fromSJ(e)
 	}
-	cfg := &core.Config{Schema: 1, Project: project, Target: target}
+	cfg := &core.Config{Schema: 1, Project: project, Target: target, Sonar: publicSonar}
 	modIDs := map[string]bool{}
 	for i, mv := range rawMods {
 		p := fmt.Sprintf("$.modules[%d]", i)
@@ -416,7 +438,7 @@ func ParseConfig(raw []byte) (*core.Config, *XError) {
 		if e != nil {
 			return nil, fromSJ(e)
 		}
-		allowed := []string{"id", "module", "analysis", "rule", "version", "source", "required", "scope", "requires", "argv", "inputs", "report", "tests", "findingExits", "severity", "timeoutSeconds", "metrics", "attachments", "remoteRequired"}
+		allowed := []string{"id", "module", "analysis", "rule", "version", "source", "required", "scope", "requires", "argv", "inputs", "report", "tests", "findingExits", "severity", "timeoutSeconds", "metrics", "attachments", "remoteRequired", "projectMetric"}
 		if xe := requireKeys(co, p, allowed, []string{"id", "module", "analysis", "rule", "version", "required", "scope", "argv", "report", "tests", "findingExits", "severity", "timeoutSeconds"}); xe != nil {
 			return nil, xe
 		}
@@ -457,12 +479,19 @@ func ParseConfig(raw []byte) (*core.Config, *XError) {
 		if chk.Required, xe = getBool(co, "required", p, true, false); xe != nil {
 			return nil, xe
 		}
+		if chk.ProjectMetric, xe = getBool(co, "projectMetric", p, false, false); xe != nil {
+			return nil, xe
+		}
 		scope, xe := getStrArray(co, "scope", p, true)
 		if xe != nil {
 			return nil, xe
 		}
 		if len(scope) == 0 {
-			return nil, xerr("invalid_value", "check scope must not be empty")
+			if !chk.ProjectMetric {
+				return nil, xerr("invalid_value", "check scope must not be empty")
+			}
+		} else if chk.ProjectMetric {
+			return nil, xerr("invalid_value", "projectMetric check must declare empty scope")
 		}
 		for _, s := range scope {
 			if !SafeRelPath(s) {
@@ -551,6 +580,16 @@ func ParseConfig(raw []byte) (*core.Config, *XError) {
 				return nil, fromSJ(e)
 			}
 			chk.RemoteRequired = b
+		}
+		if chk.ProjectMetric {
+			if chk.Source != nil || len(chk.Inputs) != 0 || len(chk.Requires) != 0 || chk.Tests ||
+				len(chk.FindingExits) != 0 || len(chk.Attachments) != 0 || len(chk.Metrics) != 1 {
+				return nil, xerr("invalid_value", "projectMetric check must be a pure single-metric threshold without source/inputs/requires/tests/findings/attachments")
+			}
+			m := chk.Metrics[0]
+			if !m.Required || m.Op == nil || m.Limit == nil || m.Unit == "" {
+				return nil, xerr("invalid_value", "projectMetric check requires one required metric with unit and threshold")
+			}
 		}
 		checkIDs[chk.ID] = true
 		cfg.Checks = append(cfg.Checks, chk)

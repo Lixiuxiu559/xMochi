@@ -59,6 +59,11 @@ type Backend interface {
 	WriteBinding(*core.BindingRecord) error
 	ReadFacts(project, source, service, key string) ([]core.FactRecord, error)
 	ReadCredential(project, service, key string) (*core.CredentialRecord, error)
+	ReadAutoAuthorization(project string) (*core.AutoScanAuthorization, error)
+	WriteAutoAuthorization(*core.AutoScanAuthorization) error
+	ReadRepoAuthorization(project string) (*core.RepoAuthorization, error)
+	WriteRepoAuthorization(*core.RepoAuthorization) error
+	WorktreeRepoIdentity(root string) (*core.WorktreeIdentity, string)
 	PeekReceiptCheck(dir string) (string, bool)
 }
 

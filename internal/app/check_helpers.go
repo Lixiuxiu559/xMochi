@@ -363,6 +363,9 @@ func pathMatchesCheck(chk core.Check, p string) bool {
 }
 
 func expectedObjects(chk core.Check, snap *core.Snapshot) ([]string, string) {
+	if chk.ProjectMetric {
+		return []string{}, ""
+	}
 	set := map[string]bool{}
 	var unsafeReason string
 	for _, s := range chk.Scope {
@@ -589,7 +592,7 @@ func moduleClosure(cfg *core.Config, startModule string) map[string]bool {
 	return out
 }
 
-func buildLogicalInput(root string, cfg *core.Config, snapshot *core.Snapshot, chk core.Check, rc resolvedCheck, expected, tests, scopeChanges []string, scope core.PlanScope, netChanges []string) (core.LogicalInput, []byte, string, *core.Error) {
+func buildLogicalInput(root string, cfg *core.Config, snapshot *core.Snapshot, chk core.Check, rc resolvedCheck, expected, tests, scopeChanges []string, scope core.PlanScope, netChanges []string, autoDependency, worktreeScope string) (core.LogicalInput, []byte, string, *core.Error) {
 	var in core.LogicalInput
 	if rc.AuthCode != "" && !rc.HasTrusted {
 		return in, nil, "", core.NewError(rc.AuthCode, "check is not authorized by trusted policy")
@@ -679,11 +682,26 @@ func buildLogicalInput(root string, cfg *core.Config, snapshot *core.Snapshot, c
 	if exits == nil {
 		exits = []int{}
 	}
+	depDigest := rc.DepDigest
+	if autoDependency != "" || worktreeScope != "" {
+		vals := map[string]string{"xmochi.dependencies": rc.DepDigest}
+		if autoDependency != "" {
+			vals["xmochi.remoteAuto"] = autoDependency
+		}
+		if worktreeScope != "" {
+			vals["xmochi.worktreeScope"] = worktreeScope
+		}
+		encoded, derr := core.EncodeNameValues(vals)
+		if derr != nil {
+			return in, nil, "", core.NewError("invalid_input", derr.Error())
+		}
+		depDigest = encoded
+	}
 	in = core.LogicalInput{
 		Profile: rc.Profile, Project: cfg.Project, Module: chk.Module, Check: chk.ID,
 		Analysis: chk.Analysis, Rule: chk.Rule, Version: chk.Version, RuleDigest: rc.RuleDigest,
 		Argv: append([]string(nil), rc.Argv...), Tool: rc.Tool, Adapter: rc.Adapter,
-		EnvironmentDigest: rc.EnvDigest, DependencyDigest: rc.DepDigest,
+		EnvironmentDigest: rc.EnvDigest, DependencyDigest: depDigest,
 		Mode: mode, Base: base, Changes: changes, Objects: objects, Tests: tests,
 		Files: files, Report: rc.Req.Report, Required: rc.Req.Required,
 		TestsRequired: rc.Req.TestsRequired, Severity: rc.Req.Severity,

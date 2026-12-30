@@ -128,6 +128,40 @@ func main() {
 		if _, err := os.Stat(filepath.Join(srcDir, ".scannerwork")); err == nil {
 			extra["sourceHasScannerwork"] = true
 		}
+		allPaths := []string{}
+		allContents := []string{}
+		allExists := []bool{}
+		byProp := map[string]any{}
+		for _, propName := range []string{"sonar.coverageReportPaths", "sonar.coverage.jacoco.xmlReportPaths", "sonar.javascript.lcov.reportPaths"} {
+			covPaths := props[propName]
+			if covPaths == "" {
+				continue
+			}
+			paths := []string{}
+			contents := []string{}
+			exists := []bool{}
+			for _, cp := range strings.Split(covPaths, ",") {
+				paths = append(paths, cp)
+				b, err := os.ReadFile(cp)
+				if err != nil {
+					exists = append(exists, false)
+					contents = append(contents, "")
+					continue
+				}
+				exists = append(exists, true)
+				contents = append(contents, string(b))
+			}
+			byProp[propName] = map[string]any{"paths": paths, "contents": contents, "exists": exists}
+			allPaths = append(allPaths, paths...)
+			allContents = append(allContents, contents...)
+			allExists = append(allExists, exists...)
+		}
+		if len(allPaths) > 0 {
+			extra["coveragePaths"] = allPaths
+			extra["coverageExists"] = allExists
+			extra["coverageContents"] = allContents
+			extra["coverageByProperty"] = byProp
+		}
 		observe(cfgStr(cfg, "observeDir"), "scan-"+safeName(key), args, extra)
 		if marker := cfgStr(cfg, "noiseMarker"); marker != "" {
 			fmt.Println(marker)
@@ -197,6 +231,9 @@ func main() {
 		_ = os.WriteFile(filepath.Join(wd, "report-task.txt"), []byte(content), 0600)
 		return
 	}
+	if name := cfgStr(cfg, "writeArtifactName"); name != "" {
+		_ = os.WriteFile(name, []byte(cfgStr(cfg, "writeArtifactContent")), 0600)
+	}
 	observe(cfgStr(cfg, "localObserveDir"), "local", args, nil)
 	fmt.Print(cfgStr(cfg, "localReport"))
 	if code := cfgNum(cfg, "localExit"); code != 0 {
@@ -206,23 +243,25 @@ func main() {
 `
 
 type remoteFixtureConfig struct {
-	LocalReport      string `json:"localReport,omitempty"`
-	LocalObserveDir  string `json:"localObserveDir,omitempty"`
-	LocalExit        int    `json:"localExit,omitempty"`
-	ObserveDir       string `json:"observeDir,omitempty"`
-	VersionLine      string `json:"versionLine,omitempty"`
-	VersionExit      int    `json:"versionExit,omitempty"`
-	ScanExit         int    `json:"scanExit,omitempty"`
-	ScanSleepMs      int    `json:"scanSleepMs,omitempty"`
-	ScanStartedFile  string `json:"scanStartedFile,omitempty"`
-	ScanWaitFile     string `json:"scanWaitFile,omitempty"`
-	PostSubmit       bool   `json:"postSubmit,omitempty"`
-	NoiseMarker      string `json:"noiseMarker,omitempty"`
-	ReportProjectKey string `json:"reportProjectKey,omitempty"`
-	ReportServerURL  string `json:"reportServerUrl,omitempty"`
-	ReportTaskID     string `json:"reportTaskId,omitempty"`
-	ReportMissing    bool   `json:"reportMissing,omitempty"`
-	ReportOldOnly    bool   `json:"reportOldOnly,omitempty"`
+	LocalReport          string `json:"localReport,omitempty"`
+	LocalObserveDir      string `json:"localObserveDir,omitempty"`
+	LocalExit            int    `json:"localExit,omitempty"`
+	WriteArtifactName    string `json:"writeArtifactName,omitempty"`
+	WriteArtifactContent string `json:"writeArtifactContent,omitempty"`
+	ObserveDir           string `json:"observeDir,omitempty"`
+	VersionLine          string `json:"versionLine,omitempty"`
+	VersionExit          int    `json:"versionExit,omitempty"`
+	ScanExit             int    `json:"scanExit,omitempty"`
+	ScanSleepMs          int    `json:"scanSleepMs,omitempty"`
+	ScanStartedFile      string `json:"scanStartedFile,omitempty"`
+	ScanWaitFile         string `json:"scanWaitFile,omitempty"`
+	PostSubmit           bool   `json:"postSubmit,omitempty"`
+	NoiseMarker          string `json:"noiseMarker,omitempty"`
+	ReportProjectKey     string `json:"reportProjectKey,omitempty"`
+	ReportServerURL      string `json:"reportServerUrl,omitempty"`
+	ReportTaskID         string `json:"reportTaskId,omitempty"`
+	ReportMissing        bool   `json:"reportMissing,omitempty"`
+	ReportOldOnly        bool   `json:"reportOldOnly,omitempty"`
 }
 
 type remoteFixture struct {
@@ -745,6 +784,7 @@ type mockSonarState struct {
 	tasks            map[string]*mockTaskSpec
 	taskCalls        map[string]int
 	gates            map[string]string
+	gateDetails      map[string]map[string]any
 	diagnostic       string
 	systemHandler    func(w http.ResponseWriter, r *http.Request) bool
 	componentHandler func(w http.ResponseWriter, r *http.Request, key string) bool
@@ -753,7 +793,7 @@ type mockSonarState struct {
 }
 
 func newMockSonarState(prefix string) *mockSonarState {
-	return &mockSonarState{prefix: prefix, keys: map[string]bool{}, tasks: map[string]*mockTaskSpec{}, taskCalls: map[string]int{}, gates: map[string]string{}}
+	return &mockSonarState{prefix: prefix, keys: map[string]bool{}, tasks: map[string]*mockTaskSpec{}, taskCalls: map[string]int{}, gates: map[string]string{}, gateDetails: map[string]map[string]any{}}
 }
 
 func (s *mockSonarState) addKey(key string) {
@@ -772,6 +812,12 @@ func (s *mockSonarState) addTask(id string, spec mockTaskSpec) {
 func (s *mockSonarState) addGate(analysisID, status string) {
 	s.mu.Lock()
 	s.gates[analysisID] = status
+	s.mu.Unlock()
+}
+
+func (s *mockSonarState) setGateDetails(analysisID string, details map[string]any) {
+	s.mu.Lock()
+	s.gateDetails[analysisID] = details
 	s.mu.Unlock()
 }
 
@@ -872,12 +918,17 @@ func (s *mockSonarState) handler(rec *mockReceiver) http.HandlerFunc {
 			}
 			s.mu.Lock()
 			status, ok := s.gates[aid]
+			details := s.gateDetails[aid]
 			s.mu.Unlock()
 			if !ok {
 				writeJSONResponse(w, 404, map[string]any{"errors": []any{map[string]any{"msg": "Analysis not found"}}})
 				return
 			}
-			writeJSONResponse(w, 200, map[string]any{"projectStatus": map[string]any{"status": status, "diagnostic": diag}})
+			ps := map[string]any{"status": status, "diagnostic": diag}
+			for k, v := range details {
+				ps[k] = v
+			}
+			writeJSONResponse(w, 200, map[string]any{"projectStatus": ps})
 		default:
 			http.NotFound(w, r)
 		}

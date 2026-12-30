@@ -4,9 +4,11 @@ import (
 	"bytes"
 	"encoding/json"
 	"errors"
+	"math"
 	"os"
 	"path/filepath"
 	"sort"
+	"strconv"
 	"strings"
 	"time"
 
@@ -140,18 +142,21 @@ func (a *App) remoteAuthorizationCheck(project, root string, cfg *core.Config, s
 		return false, "untrusted_command"
 	}
 	tp, ok := freshTrust.Projects[project]
-	if !ok || canonicalPath(tp.Root) != canonicalPath(root) {
+	if !ok {
+		return false, "untrusted_command"
+	}
+	effectiveTP, _, reason := a.effectiveTrustForRoot(project, root, cfg, &tp)
+	if reason != "" || effectiveTP == nil || canonicalPath(effectiveTP.Root) != canonicalPath(root) {
 		return false, "untrusted_command"
 	}
 	if len(entries) == 0 {
 		return false, "untrusted_command"
 	}
-	tpCopy := tp
 	for _, ce := range entries {
 		if ce == nil || ce.rc.AuthCode != "" || !ce.rc.HasTrusted {
 			return false, "untrusted_command"
 		}
-		rcNow := resolveCheckPolicy(root, cfg, &tpCopy, ce.chk, snap)
+		rcNow := resolveCheckPolicy(root, cfg, effectiveTP, ce.chk, snap)
 		if rcNow.AuthCode != "" || !rcNow.HasTrusted || !policyEquivalent(ce.rc, rcNow) {
 			return false, "untrusted_command"
 		}
@@ -382,6 +387,29 @@ func (a *App) RunCheck(req CheckRequest) core.CheckOutput {
 	}
 	snap := capture.Snapshot
 	scopePlan := capture.Scope
+	// Shared repository authorization is an explicit opt-in. The original
+	// single-root trust policy alone never expands to sibling worktrees; a
+	// valid repo authorization plus live Git member/identity checks yields an
+	// effective trust root for this worktree and a worktree-specific salt.
+	worktreeSalt := ""
+	shareReason := ""
+	if frozenTP != nil {
+		if etp, share, reason := a.effectiveTrustForRoot(project, root, cfg, frozenTP); share != nil && share.Shared {
+			shareReason = reason
+			worktreeSalt = share.Salt
+			if etp != nil {
+				frozenTP = etp
+			}
+		} else {
+			shareReason = reason
+			if etp != nil {
+				frozenTP = etp
+			}
+		}
+	}
+	if recheck && plan.Worktree != worktreeSalt && !(plan.Worktree != "" && shareReason != "") {
+		return publicCheckError(runID, &project, "invalid_plan")
+	}
 	policyOK := frozenTP != nil && canonicalPath(frozenTP.Root) == canonicalPath(root)
 	actual := ""
 	if scopePlan.Actual != nil {
@@ -476,12 +504,32 @@ func (a *App) RunCheck(req CheckRequest) core.CheckOutput {
 		if !affected {
 			ce.notApplic = "not_affected"
 		}
-		if affected && ce.objUnsafe == "" && len(ce.expected) > 0 && ce.rc.HasTrusted {
+		entries = append(entries, ce)
+	}
+	localAuthorized := func() (bool, string) {
+		return a.remoteAuthorizationCheck(project, root, cfg, snap, entries, frozenTP)
+	}
+	// Automatic remote selection depends only on an explicit, current,
+	// protected local authorization bound to this project root, target,
+	// binding/trust revisions and scanner. No binding, repository config or
+	// environment variable alone can enable it; a repository public target
+	// that disagrees with the authoritative binding disables automatic upload.
+	var autoState *autoAuthState
+	if a.validateSharedPublicTarget(project, cfg) == "" {
+		autoState = a.resolveAutoAuthorization(project, root, localAuthorized)
+	}
+	autoRun := !req.RemoteScan && autoState != nil
+	autoExtraDep := ""
+	if autoRun {
+		autoExtraDep = autoState.digest
+	}
+	for _, ce := range entries {
+		if ce.affected && ce.objUnsafe == "" && (len(ce.expected) > 0 || ce.chk.ProjectMetric) && ce.rc.HasTrusted {
 			var scopeChanges []string
 			if actual != "full" {
 				scopeChanges = capture.NetChanges
 			}
-			_, raw, dig, ierr := buildLogicalInput(root, cfg, snap, chk, ce.rc, ce.expected, ce.tests, scopeChanges, scopePlan, capture.NetChanges)
+			_, raw, dig, ierr := buildLogicalInput(root, cfg, snap, ce.chk, ce.rc, ce.expected, ce.tests, scopeChanges, scopePlan, capture.NetChanges, autoExtraDep, worktreeSalt)
 			if ierr != nil {
 				ce.inputErr = ierr
 			} else {
@@ -489,7 +537,6 @@ func (a *App) RunCheck(req CheckRequest) core.CheckOutput {
 				ce.inputDigest = dig
 			}
 		}
-		entries = append(entries, ce)
 	}
 	// Assemble scope fields.
 	scopeOut := core.Scope{
@@ -537,7 +584,7 @@ func (a *App) RunCheck(req CheckRequest) core.CheckOutput {
 		Scope: core.PlanScope{Requested: scopePlan.Requested, Actual: scopePlan.Actual, BaseArg: scopePlan.BaseArg,
 			Base: scopePlan.Base, Target: scopePlan.Target, Reason: scopePlan.Reason},
 		Config: *cfg, Trust: *trust, TrustDigest: trustDigest,
-		BaselineRev: baselineRev, Items: planItems,
+		BaselineRev: baselineRev, Worktree: worktreeSalt, Items: planItems,
 	}
 	if err := a.b.SavePlan(savePlan); err != nil {
 		scope := core.Scope{Requested: scopePlan.Requested, Actual: scopePlan.Actual, BaseArg: scopePlan.BaseArg,
@@ -637,9 +684,24 @@ func (a *App) RunCheck(req CheckRequest) core.CheckOutput {
 		metricsReq       core.Requirements
 		hadEvidence      bool
 		reused           *core.ReceiptEvidence
+		handoff          []scanHandoffArtifact
 		retried          bool
 	}
 	track := make([]itemTrack, len(entries))
+	for i, ce := range entries {
+		track[i].chk = ce.chk
+		track[i].metricsReq = ce.rc.Req
+		item := &items[i]
+		item.Required = ce.rc.Req.Required
+		if ce.rc.Tool != "" && ce.rc.HasTrusted {
+			t := ce.rc.Tool
+			item.Tool = &t
+		}
+		if ce.inputDigest != "" {
+			d := ce.inputDigest
+			item.Input = &d
+		}
+	}
 	var pending []pendingReceipt
 	stopSchedule := false
 	allowedPublish := func(ce *checkEntry) (*core.Registration, bool) {
@@ -675,8 +737,11 @@ func (a *App) RunCheck(req CheckRequest) core.CheckOutput {
 		if !ok {
 			return false, "untrusted_command"
 		}
-		tpCopy := tp
-		rcNow := resolveCheckPolicy(root, cfg, &tpCopy, ce.chk, snap)
+		effectiveTP, _, effReason := a.effectiveTrustForRoot(project, root, cfg, &tp)
+		rcNow := resolveCheckPolicy(root, cfg, &tp, ce.chk, snap)
+		if effReason == "" && effectiveTP != nil {
+			rcNow = resolveCheckPolicy(root, cfg, effectiveTP, ce.chk, snap)
+		}
 		if rcNow.Req.Required {
 			item.Required = true
 		}
@@ -696,6 +761,7 @@ func (a *App) RunCheck(req CheckRequest) core.CheckOutput {
 	}
 	executeEntry := func(i int, ce *checkEntry, rejectReasons []string) {
 		item := &items[i]
+		track[i].handoff = nil
 		// Execute trusted command in isolated snapshot copy.
 		scratch, serr := a.b.CreateScratchDir("run-" + safePrefix(runID) + "-" + safePrefix(ce.chk.ID))
 		if serr != nil {
@@ -744,9 +810,7 @@ func (a *App) RunCheck(req CheckRequest) core.CheckOutput {
 			stopSchedule = true
 		case execRes.ProcessLeak:
 			primary = "process_leak"
-			if execRes.LeftoverDir != "" {
-				stopSchedule = true
-			}
+			stopSchedule = true
 		case execRes.MissingTool:
 			primary = "missing_tool"
 		case execRes.StartError != "":
@@ -801,6 +865,15 @@ func (a *App) RunCheck(req CheckRequest) core.CheckOutput {
 					reportRaw = append([]byte(nil), execRes.Stdout...)
 					fin = finalizeEvidence(rep, ce.rc.Req, ce.chk, ce.rc.IdentityVersion, baselineObj, baselineErr, baselineLoaded)
 					parseOK = true
+					for _, att := range ce.rc.Req.Attachments {
+						if isCoverageKind(att.Kind) {
+							data := attachments[att.Name]
+							track[i].handoff = append(track[i].handoff, scanHandoffArtifact{
+								CheckID: ce.chk.ID, Name: att.Name, Kind: att.Kind,
+								Digest: core.DigestBytes(data), Data: append([]byte(nil), data...),
+							})
+						}
+					}
 				}
 			}
 		}
@@ -860,19 +933,14 @@ func (a *App) RunCheck(req CheckRequest) core.CheckOutput {
 		}
 	}
 
-	for i, ce := range entries {
+	scheduled := make([]bool, len(entries))
+	scheduleItem := func(i int) {
+		if scheduled[i] {
+			return
+		}
+		scheduled[i] = true
+		ce := entries[i]
 		item := &items[i]
-		track[i].chk = ce.chk
-		track[i].metricsReq = ce.rc.Req
-		item.Required = ce.rc.Req.Required
-		if ce.rc.Tool != "" && ce.rc.HasTrusted {
-			t := ce.rc.Tool
-			item.Tool = &t
-		}
-		if ce.inputDigest != "" {
-			d := ce.inputDigest
-			item.Input = &d
-		}
 		// Cancel check before scheduling.
 		if req.Cancel != nil {
 			select {
@@ -888,29 +956,29 @@ func (a *App) RunCheck(req CheckRequest) core.CheckOutput {
 				item.Reason = ptrStr("untrusted_command")
 				item.Next = nextForReason("untrusted_command")
 				item.Metrics = placeholderMetrics(ce.rc.Req, "not_run")
-				continue
+				return
 			}
 			item.State = "not_applicable"
 			item.Source = "none"
 			item.Reason = ptrStr(ce.notApplic)
 			item.Metrics = placeholderMetrics(ce.rc.Req, "not_applicable")
-			continue
+			return
 		}
 		if ce.objUnsafe != "" {
 			item.State = "incomplete"
 			item.Reason = ptrStr(ce.objUnsafe)
 			item.Next = "修复或移除不安全的输入路径（链接、子模块或非法路径）后重试"
 			item.Metrics = placeholderMetrics(ce.rc.Req, "not_run")
-			continue
+			return
 		}
 		if stopSchedule {
 			item.State = "incomplete"
 			item.Reason = ptrStr("canceled")
 			item.Next = "取消后不再调度新检查；重新发起检查"
 			item.Metrics = placeholderMetrics(ce.rc.Req, "not_run")
-			continue
+			return
 		}
-		if len(ce.expected) == 0 {
+		if len(ce.expected) == 0 && !ce.chk.ProjectMetric {
 			if ce.rc.Req.Required {
 				item.State = "incomplete"
 				item.Reason = ptrStr("no_applicable_objects")
@@ -920,15 +988,19 @@ func (a *App) RunCheck(req CheckRequest) core.CheckOutput {
 				item.Reason = ptrStr("no_applicable_objects")
 			}
 			item.Metrics = placeholderMetrics(ce.rc.Req, "not_run")
-			continue
+			return
 		}
-		item.Expected = append([]string{}, ce.expected...)
+		if ce.chk.ProjectMetric {
+			item.Expected = []string{}
+		} else {
+			item.Expected = append([]string{}, ce.expected...)
+		}
 		if ce.inputErr != nil {
 			item.State = "incomplete"
 			item.Reason = ptrStr(ce.inputErr.Code)
 			item.Next = "修正输入或信任配置后重试"
 			item.Metrics = placeholderMetrics(ce.rc.Req, "not_run")
-			continue
+			return
 		}
 		// Reuse verification.
 		var validEvidence []*core.ReceiptEvidence
@@ -976,6 +1048,19 @@ func (a *App) RunCheck(req CheckRequest) core.CheckOutput {
 						break
 					}
 				}
+				if attOK {
+					for _, att := range ce.rc.Req.Attachments {
+						if !isCoverageKind(att.Kind) {
+							continue
+						}
+						data, rerr := a.b.ReadFileNoSymlinkAbs(filepath.Join(ev.Dir, att.Name))
+						if rerr != nil || core.DigestBytes(data) != ev.Artifacts[att.Name].Digest {
+							rejectReasons = append(rejectReasons, "missing_attachment")
+							attOK = false
+							break
+						}
+					}
+				}
 				if !attOK {
 					continue
 				}
@@ -1008,11 +1093,29 @@ func (a *App) RunCheck(req CheckRequest) core.CheckOutput {
 				item.Reason = ptrStr("receipt_conflict")
 				item.Next = "查明相互矛盾回执的来源或失效依据后再检查"
 				item.Metrics = placeholderMetrics(ce.rc.Req, "not_run")
-				continue
+				return
 			}
 			ev := first
 			rep := ev.Report
 			rcpt := ev.Receipt
+			covArts := []scanHandoffArtifact{}
+			for _, att := range ce.rc.Req.Attachments {
+				if !isCoverageKind(att.Kind) {
+					continue
+				}
+				data, rerr := a.b.ReadFileNoSymlinkAbs(filepath.Join(ev.Dir, att.Name))
+				if rerr != nil || core.DigestBytes(data) != ev.Artifacts[att.Name].Digest {
+					item.State = "incomplete"
+					item.Reason = ptrStr("missing_attachment")
+					item.Next = nextForReason("missing_attachment")
+					item.Metrics = placeholderMetrics(ce.rc.Req, "not_run")
+					return
+				}
+				covArts = append(covArts, scanHandoffArtifact{
+					CheckID: ce.chk.ID, Name: att.Name, Kind: att.Kind,
+					Digest: core.DigestBytes(data), Data: append([]byte(nil), data...),
+				})
+			}
 			item.Source = "reused"
 			rname := rcpt.Run + "/" + rcpt.Check
 			item.Receipt = &rname
@@ -1033,7 +1136,8 @@ func (a *App) RunCheck(req CheckRequest) core.CheckOutput {
 			track[i].violationReasons = fin.ViolationReasons
 			track[i].hadEvidence = true
 			track[i].reused = ev
-			continue
+			track[i].handoff = covArts
+			return
 		}
 		// No valid reuse; execution authorization.
 		if ce.rc.MissingEntry || ce.rc.AuthCode == "untrusted_command" || !ce.rc.HasTrusted {
@@ -1051,7 +1155,7 @@ func (a *App) RunCheck(req CheckRequest) core.CheckOutput {
 			item.Reason = ptrStr(primary)
 			item.Next = nextForReason(primary)
 			item.Metrics = placeholderMetrics(ce.rc.Req, "not_run")
-			continue
+			return
 		}
 		if ce.rc.AuthCode != "" {
 			primary := ce.rc.AuthCode
@@ -1062,15 +1166,14 @@ func (a *App) RunCheck(req CheckRequest) core.CheckOutput {
 			item.Reason = ptrStr(primary)
 			item.Next = nextForReason(primary)
 			item.Metrics = placeholderMetrics(ce.rc.Req, "not_run")
-			continue
+			return
 		}
 		executeEntry(i, ce, rejectReasons)
 	}
 	_ = allowedPublish
-	// Final decision boundary: after initial executions and bounded automatic
-	// retries complete, re-read the latest trusted policy and producer
-	// registrations together. Results only survive if both still authorize the
-	// evidence; invalidated items are cleared and blocking reasons retained.
+	// Final decision boundary helpers: after initial executions and bounded
+	// automatic retries complete, re-read the latest trusted policy and
+	// producer registrations together.
 	invalidatedItems := map[string]bool{}
 	var finalPolicyReasons []string
 	freshRegistrationFor := func(producer string) (*core.Registration, string) {
@@ -1145,125 +1248,23 @@ func (a *App) RunCheck(req CheckRequest) core.CheckOutput {
 		}
 		return true, ""
 	}
-	for pass := 0; pass < 2; pass++ {
-		allowRetry := pass == 0
-		anyRetry := false
-		freshTrust, freshTrustRaw, freshTrustPresent, freshTrustErr := a.b.ReadTrust()
-		freshTrustDigest := "absent"
-		if freshTrustPresent {
-			freshTrustDigest = core.DigestBytes(freshTrustRaw)
-		}
-		trustChanged := freshTrustErr != nil || freshTrustDigest != trustDigest
-		var freshTP *core.TrustProject
-		if freshTrustErr == nil && freshTrustPresent && freshTrust != nil {
-			if tp, ok := freshTrust.Projects[project]; ok {
-				tpCopy := tp
-				freshTP = &tpCopy
-			}
-		}
-		for i, ce := range entries {
-			item := &items[i]
-			if !ce.affected && item.State == "not_applicable" {
-				continue
-			}
-			if trustChanged {
-				badReason := ""
-				if freshTrustErr != nil || !freshTrustPresent || freshTP == nil {
-					badReason = "untrusted_command"
-				} else {
-					rc2 := resolveCheckPolicy(root, cfg, freshTP, ce.chk, snap)
-					equiv := policyEquivalent(ce.rc, rc2)
-					// Use the latest merged protected requirements for the
-					// item's required flag even when validation fails; a
-					// protected required floor already observed is never lowered.
-					if rc2.Req.Required {
-						item.Required = true
-					}
-					if rc2.AuthCode != "" || !rc2.HasTrusted {
-						badReason = rc2.AuthCode
-						if badReason == "" {
-							badReason = "untrusted_command"
-						}
-					} else if !equiv {
-						badReason = "untrusted_command"
-					}
-					if badReason != "" && rc2.Req.Required != ce.rc.Req.Required {
-						ce.rc.Req = rc2.Req
-					}
-				}
-				if badReason != "" {
-					clearItemInvalid(item, ce, badReason)
-					track[i].reused = nil
-					track[i].violationReasons = nil
-					track[i].hadEvidence = false
-					invalidatedItems[ce.chk.ID] = true
-					finalPolicyReasons = append(finalPolicyReasons, badReason)
-					continue
-				}
-			}
-			if item.Source == "reused" && track[i].reused != nil {
-				ev := track[i].reused
-				ok, reason := verifyReusedFresh(ev)
-				if !ok {
-					if allowRetry && !track[i].retried && !ce.rc.MissingEntry && ce.rc.AuthCode == "" && ce.rc.HasTrusted && ce.inputDigest != "" {
-						track[i].retried = true
-						resetItemForRetry(item, ce)
-						track[i].reused = nil
-						track[i].violationReasons = nil
-						track[i].hadEvidence = false
-						executeEntry(i, ce, nil)
-						anyRetry = true
-					} else {
-						clearItemInvalid(item, ce, reason)
-						track[i].reused = nil
-						track[i].violationReasons = nil
-						track[i].hadEvidence = false
-						invalidatedItems[ce.chk.ID] = true
-						if item.Required {
-							finalPolicyReasons = append(finalPolicyReasons, reason)
-						}
-					}
-				}
-				continue
-			}
-			if item.Source == "executed" {
-				ok, reason := verifyExecutedFresh(ce, ce.chk.ID)
-				if !ok {
-					clearItemInvalid(item, ce, reason)
-					track[i].violationReasons = nil
-					track[i].hadEvidence = false
-					invalidatedItems[ce.chk.ID] = true
-					if item.Required {
-						finalPolicyReasons = append(finalPolicyReasons, reason)
-					}
-				}
-			}
-		}
-		if !anyRetry {
-			break
-		}
-	}
-	if len(invalidatedItems) > 0 {
-		filtered := pending[:0]
-		for _, p := range pending {
-			if !invalidatedItems[p.itemID] {
-				filtered = append(filtered, p)
-			}
-		}
-		pending = filtered
-	}
-	localAuthorized := func() (bool, string) {
-		return a.remoteAuthorizationCheck(project, root, cfg, snap, entries, frozenTP)
-	}
 	// Consistency / drift check before publishing conclusions.
 	runInputDriftCheck := func() ([]string, bool) {
 		reasons := []string{}
-		if dr := a.b.DetectInputDrift(root, capture); dr.Err != nil {
+		markAllInputChanged := func() {
 			for i, ce := range entries {
 				if ce.affected && items[i].State != "not_applicable" {
 					markInputChanged(&items[i], nil, "input_changed")
+					track[i].reused = nil
+					track[i].violationReasons = nil
+					track[i].hadEvidence = false
+					track[i].handoff = nil
+					invalidatedItems[ce.chk.ID] = true
 				}
 			}
+		}
+		if dr := a.b.DetectInputDrift(root, capture); dr.Err != nil {
+			markAllInputChanged()
 			reasons = append(reasons, "input_changed")
 			return reasons, true
 		} else if len(dr.ChangedPaths) > 0 || dr.RefsChanged || dr.AllAffected || dr.IndexChanged {
@@ -1293,10 +1294,13 @@ func (a *App) RunCheck(req CheckRequest) core.CheckOutput {
 				}
 				if hit && (ce.affected || len(ce.expected) > 0) {
 					invalidated[ce.chk.ID] = true
-					if items[i].State != "incomplete" || true {
-						markInputChanged(&items[i], nil, "input_changed")
-						reasons = append(reasons, "input_changed")
-					}
+					invalidatedItems[ce.chk.ID] = true
+					markInputChanged(&items[i], nil, "input_changed")
+					track[i].reused = nil
+					track[i].violationReasons = nil
+					track[i].hadEvidence = false
+					track[i].handoff = nil
+					reasons = append(reasons, "input_changed")
 				}
 			}
 			if len(invalidated) > 0 {
@@ -1312,10 +1316,203 @@ func (a *App) RunCheck(req CheckRequest) core.CheckOutput {
 		}
 		return reasons, false
 	}
-	driftReasons, driftAny := runInputDriftCheck()
-	authPrePublish := true
+	deduped := map[string]bool{}
+	var dedupAuthState *autoAuthState
+	invalidateDeduped := func(reason string) {
+		for id := range deduped {
+			for i, ce := range entries {
+				if ce.chk.ID != id {
+					continue
+				}
+				clearItemInvalid(&items[i], ce, reason)
+				track[i].reused = nil
+				track[i].violationReasons = nil
+				track[i].hadEvidence = false
+				track[i].handoff = nil
+				invalidatedItems[id] = true
+			}
+		}
+		deduped = map[string]bool{}
+	}
+	collectHandoff := func() []scanHandoffArtifact {
+		var out []scanHandoffArtifact
+		for i, ce := range entries {
+			if len(track[i].handoff) == 0 {
+				continue
+			}
+			if items[i].Source != "executed" && items[i].Source != "reused" {
+				continue
+			}
+			if items[i].State == "incomplete" || items[i].State == "not_run" || items[i].State == "not_applicable" {
+				continue
+			}
+			for _, a := range track[i].handoff {
+				cp := a
+				cp.Data = append([]byte(nil), a.Data...)
+				out = append(out, cp)
+			}
+			_ = ce
+		}
+		return out
+	}
+	inputDriftDetected := func() bool {
+		dr := a.b.DetectInputDrift(root, capture)
+		return dr.Err != nil || len(dr.ChangedPaths) > 0 || dr.RefsChanged || dr.AllAffected || dr.IndexChanged
+	}
+	remotePlanned := req.RemoteScan || autoRun
 	var remoteScan *remoteScanOutcome
-	if req.RemoteScan {
+	var driftReasons []string
+	var driftAny bool
+	authPrePublish := false
+	autoAuthFailed := false
+	// invalidateRemoteDerived is the single path for rejecting a gate result
+	// and any Sonar-derived item evidence together. Real local results remain
+	// intact; only source=sonar items and the remote gate are cleared.
+	invalidateRemoteDerived := func(kind string, reasons []string) {
+		if len(reasons) == 0 {
+			reasons = []string{"remote_unavailable"}
+		}
+		if remoteScan != nil && (remoteScan.kind == remoteKindOK || remoteScan.kind == remoteKindGateError) {
+			over := makeRemoteOutcome(kind, reasons, nil, remoteScan.public.ScannerVersion)
+			remoteScan = &over
+		}
+		invalidateDeduped(reasons[0])
+		pending = nil
+	}
+	invalidateRemoteWithReason := func(reason string) {
+		invalidateRemoteDerived(remoteKindIncomplete, []string{reason})
+	}
+	applySonarDedupe := func() {
+		if remoteScan == nil || (remoteScan.kind != remoteKindOK && remoteScan.kind != remoteKindGateError) || remoteScan.evidence == nil {
+			return
+		}
+		ev := remoteScan.evidence
+		if ev.SnapshotManifestDigest == "" || ev.SnapshotManifestDigest != snapshotScannerManifestDigest(snap) {
+			return
+		}
+		if ev.ScannerInputDigest == "" || ev.ScannerResolved == "" || ev.ScannerDigest == "" {
+			return
+		}
+		if actual != "full" || scopePlan.Base != nil || baselineLoaded || baselineObj != nil || baselineErr != "" {
+			return
+		}
+		var authRec *core.AutoScanAuthorization
+		if autoRun {
+			if autoState == nil || a.autoAuthorizationFreshReason(autoState, project, root) != "" {
+				return
+			}
+			dedupAuthState = autoState
+			cp := cloneAutoAuthorization(autoState.record)
+			authRec = &cp
+		} else {
+			st := a.resolveAutoAuthorization(project, root, localAuthorized)
+			if st == nil {
+				return
+			}
+			dedupAuthState = st
+			cp := cloneAutoAuthorization(st.record)
+			authRec = &cp
+		}
+		if ev.ScannerResolved != authRec.Scanner || ev.ScannerDigest != authRec.ScannerDigest {
+			return
+		}
+		for i, ce := range entries {
+			if scheduled[i] || invalidatedItems[ce.chk.ID] {
+				continue
+			}
+			if !ce.affected || ce.objUnsafe != "" || (!ce.chk.ProjectMetric && len(ce.expected) == 0) || ce.inputErr != nil {
+				continue
+			}
+			metric, limit, _, mp, ok := validateEquivalenceMapping(authRec, project, ce.chk, ce.rc)
+			if !ok {
+				continue
+			}
+			okCond, violated, actualCanon := gateConditionForMapping(ev, mp, metric, limit)
+			if !okCond {
+				continue
+			}
+			value, perr := strconv.ParseFloat(actualCanon, 64)
+			if perr != nil || math.IsNaN(value) || math.IsInf(value, 0) {
+				continue
+			}
+			item := &items[i]
+			item.Expected = []string{}
+			// A project-metric item never claims per-file coverage; no expected
+			// file list is copied into covered.
+			item.Covered = []string{}
+			item.Environment = []string{}
+			item.Source = "sonar"
+			item.Receipt = nil
+			item.Producer = nil
+			item.Generation = nil
+			item.ChildExit = nil
+			item.Tests = nil
+			item.Counts = core.Counts{}
+			item.Issues = []core.Issue{}
+			src := "sonar:" + mp.SonarMetricKey
+			v := value
+			item.Metrics = []core.MetricOut{{Name: metric.Name, Value: &v, Unit: metric.Unit, Source: &src}}
+			item.SetUncertain(false)
+			if violated {
+				item.State = "findings"
+				item.Reason = ptrStr("threshold_failed")
+				item.Next = "按映射的 Sonar 条件修复后重新检查"
+				item.SetBlocking(true)
+				track[i].violationReasons = []string{"threshold_failed"}
+			} else {
+				item.State = "clean"
+				item.Reason = nil
+				item.Next = ""
+				item.SetBlocking(false)
+				track[i].violationReasons = nil
+			}
+			track[i].reused = nil
+			track[i].hadEvidence = true
+			track[i].handoff = nil
+			scheduled[i] = true
+			deduped[ce.chk.ID] = true
+		}
+	}
+	// Decide which checks are genuinely eligible for narrow Sonar gate-metric
+	// substitution. Only those may be deferred until after the scan; all other
+	// local items (including coverage producers and any file-scoped/mixed/custom
+	// checks) run before upload so pre-launch cleanup/safety failures block it.
+	deferToSonar := make([]bool, len(entries))
+	if remotePlanned && autoState != nil && autoState.record.Enabled {
+		explicitScannerOK := true
+		if req.RemoteScan {
+			explicitScannerOK = false
+			if resolved, reason := scannerPathResolve(req.Scanner); reason == "" && resolved == autoState.record.Scanner {
+				explicitScannerOK = true
+			}
+		}
+		if explicitScannerOK && actual == "full" && scopePlan.Base == nil && !baselineLoaded && baselineObj == nil && baselineErr == "" {
+			for i, ce := range entries {
+				if ce == nil || !ce.affected || ce.objUnsafe != "" || ce.inputErr != nil || !ce.rc.HasTrusted {
+					continue
+				}
+				if _, _, _, mp, ok := validateEquivalenceMapping(autoState.record, project, ce.chk, ce.rc); ok && mp != nil {
+					deferToSonar[i] = true
+				}
+			}
+		}
+	}
+	unsupportedCoverage := ""
+	for _, ce := range entries {
+		if ce != nil && ce.affected {
+			if k := unsupportedCoverageKindIn(ce.rc.Req); k != "" {
+				unsupportedCoverage = k
+				break
+			}
+		}
+	}
+	if remotePlanned {
+		for i := range entries {
+			if !deferToSonar[i] {
+				scheduleItem(i)
+			}
+		}
+		driftReasons, driftAny = runInputDriftCheck()
 		canceled := false
 		if req.Cancel != nil {
 			select {
@@ -1330,16 +1527,39 @@ func (a *App) RunCheck(req CheckRequest) core.CheckOutput {
 			rr = makeRemoteOutcome(remoteKindCanceled, []string{remoteReasonCanceled}, nil, nil)
 		case stopSchedule:
 			rr = makeRemoteOutcome(remoteKindIncomplete, []string{"cleanup_unconfirmed"}, nil, nil)
-		case driftAny:
+		case driftAny || len(invalidatedItems) > 0 && driftAny:
 			rr = makeRemoteOutcome(remoteKindIncomplete, []string{"input_changed"}, nil, nil)
+		case unsupportedCoverage != "":
+			rr = makeRemoteOutcome(remoteKindBlocked, []string{"unsupported_coverage_format"}, nil, nil)
 		default:
 			if ok, reason := localAuthorized(); !ok {
 				if reason == "" {
 					reason = "untrusted_command"
 				}
 				rr = makeRemoteOutcome(remoteKindBlocked, []string{reason}, nil, nil)
+			} else if autoRun {
+				if reason := a.autoAuthorizationFreshReason(autoState, project, root); reason != "" {
+					rr = makeRemoteOutcome(remoteKindBlocked, []string{reason}, nil, nil)
+				} else {
+					remoteReq := req
+					remoteReq.Scanner = autoState.record.Scanner
+					handoff := collectHandoff()
+					rr = a.runRemoteScan(project, remoteTask, snap, runID, remoteReq, func() (bool, string) {
+						if ok, reason := localAuthorized(); !ok {
+							if reason == "" {
+								reason = "untrusted_command"
+							}
+							return false, reason
+						}
+						if reason := a.autoAuthorizationFreshReason(autoState, project, root); reason != "" {
+							return false, reason
+						}
+						return true, ""
+					}, inputDriftDetected, handoff)
+				}
 			} else {
-				rr = a.runRemoteScan(project, remoteTask, snap, runID, req, localAuthorized)
+				handoff := collectHandoff()
+				rr = a.runRemoteScan(project, remoteTask, snap, runID, req, localAuthorized, inputDriftDetected, handoff)
 			}
 		}
 		remoteScan = &rr
@@ -1350,11 +1570,7 @@ func (a *App) RunCheck(req CheckRequest) core.CheckOutput {
 			driftReasons = append(driftReasons, postDriftReasons...)
 		}
 		if driftAny || postDriftAny {
-			if remoteScan.kind == remoteKindOK || remoteScan.kind == remoteKindGateError {
-				over := makeRemoteOutcome(remoteKindIncomplete, []string{"input_changed"}, nil, remoteScan.public.ScannerVersion)
-				remoteScan = &over
-			}
-			pending = nil
+			invalidateRemoteDerived(remoteKindIncomplete, []string{"input_changed"})
 		}
 		postAuthOK := true
 		if ok, reason := localAuthorized(); !ok {
@@ -1370,14 +1586,12 @@ func (a *App) RunCheck(req CheckRequest) core.CheckOutput {
 				track[i].reused = nil
 				track[i].violationReasons = nil
 				track[i].hadEvidence = false
+				track[i].handoff = nil
 				invalidatedItems[ce.chk.ID] = true
 			}
 			finalPolicyReasons = append(finalPolicyReasons, reason)
-			pending = nil
-			if remoteScan.kind == remoteKindOK || remoteScan.kind == remoteKindGateError {
-				over := makeRemoteOutcome(remoteKindIncomplete, []string{reason}, nil, remoteScan.public.ScannerVersion)
-				remoteScan = &over
-			} else {
+			invalidateRemoteWithReason(reason)
+			if remoteScan != nil && !(remoteScan.kind == remoteKindOK || remoteScan.kind == remoteKindGateError) {
 				// Never retain credential metadata on an authorization failure.
 				remoteScan.credentialResolved = false
 				remoteScan.credentialDigest = ""
@@ -1389,22 +1603,221 @@ func (a *App) RunCheck(req CheckRequest) core.CheckOutput {
 		authPrePublish = postAuthOK
 		if postAuthOK {
 			if reason := a.remoteCredentialChangedReason(project, remoteScan); reason != "" {
-				pending = nil
-				if remoteScan.kind == remoteKindOK || remoteScan.kind == remoteKindGateError {
-					over := makeRemoteOutcome(remoteKindIncomplete, []string{reason}, nil, remoteScan.public.ScannerVersion)
-					remoteScan = &over
+				invalidateRemoteWithReason(reason)
+			}
+		}
+		if autoRun && autoState != nil {
+			if reason := a.autoAuthorizationFreshReason(autoState, project, root); reason != "" {
+				autoAuthFailed = true
+				invalidateRemoteWithReason(reason)
+				finalPolicyReasons = append(finalPolicyReasons, reason)
+				if remoteScan != nil && !(remoteScan.kind == remoteKindOK || remoteScan.kind == remoteKindGateError) {
+					remoteScan.credentialResolved = false
+					remoteScan.credentialDigest = ""
+					remoteScan.credentialProject = ""
+					remoteScan.credentialService = ""
+					remoteScan.credentialKey = ""
 				}
 			}
 		}
+		if !driftAny && !postDriftAny && autoAuthFailed == false {
+			applySonarDedupe()
+		}
+	}
+	// Schedule any remaining local items (supplementary checks after the
+	// Sonar pass, or all local checks when no remote action was selected).
+	deferredFallbackFailed := false
+	deferredFallbackReason := ""
+	for i := range entries {
+		if invalidatedItems[entries[i].chk.ID] {
+			continue
+		}
+		wasDeferred := remotePlanned && deferToSonar[i] && !scheduled[i]
+		scheduleItem(i)
+		if wasDeferred && !invalidatedItems[entries[i].chk.ID] && items[i].State == "incomplete" && items[i].Reason != nil {
+			reason := *items[i].Reason
+			if reason == "cleanup_unconfirmed" || reason == "process_leak" {
+				// A mapped projectMetric may upload once before its deferred local
+				// fallback, but a cleanup/process leak during that fallback stops
+				// scheduling immediately and is invalidated through the unified
+				// remote path after the final local-evidence policy check (so the
+				// pending receipts still verify unrelated real local results, then
+				// are suppressed before sealing).
+				deferredFallbackFailed = true
+				deferredFallbackReason = reason
+				stopSchedule = true
+			}
+		}
+	}
+	// Final policy/registration boundary after executions and retries.
+	for pass := 0; pass < 2; pass++ {
+		allowRetry := pass == 0
+		anyRetry := false
+		freshTrust, freshTrustRaw, freshTrustPresent, freshTrustErr := a.b.ReadTrust()
+		freshTrustDigest := "absent"
+		if freshTrustPresent {
+			freshTrustDigest = core.DigestBytes(freshTrustRaw)
+		}
+		trustChanged := freshTrustErr != nil || freshTrustDigest != trustDigest
+		var freshTP *core.TrustProject
+		if freshTrustErr == nil && freshTrustPresent && freshTrust != nil {
+			if tp, ok := freshTrust.Projects[project]; ok {
+				tpCopy := tp
+				freshTP = &tpCopy
+			}
+		}
+		var freshEffectiveTP *core.TrustProject
+		accessLost := false
+		if freshTP != nil {
+			if etp, _, er := a.effectiveTrustForRoot(project, root, cfg, freshTP); er == "" && etp != nil {
+				freshEffectiveTP = etp
+			} else {
+				accessLost = true
+			}
+		} else if frozenTP != nil {
+			accessLost = true
+		}
+		policyChanged := trustChanged || accessLost
+		for i, ce := range entries {
+			item := &items[i]
+			if !ce.affected && item.State == "not_applicable" {
+				continue
+			}
+			if policyChanged {
+				badReason := ""
+				if freshTrustErr != nil || !freshTrustPresent || freshEffectiveTP == nil {
+					badReason = "untrusted_command"
+				} else {
+					rc2 := resolveCheckPolicy(root, cfg, freshEffectiveTP, ce.chk, snap)
+					equiv := policyEquivalent(ce.rc, rc2)
+					// Use the latest merged protected requirements for the
+					// item's required flag even when validation fails; a
+					// protected required floor already observed is never lowered.
+					if rc2.Req.Required {
+						item.Required = true
+					}
+					if rc2.AuthCode != "" || !rc2.HasTrusted {
+						badReason = rc2.AuthCode
+						if badReason == "" {
+							badReason = "untrusted_command"
+						}
+					} else if !equiv {
+						badReason = "untrusted_command"
+					}
+					if badReason != "" && rc2.Req.Required != ce.rc.Req.Required {
+						ce.rc.Req = rc2.Req
+					}
+				}
+				if badReason != "" {
+					clearItemInvalid(item, ce, badReason)
+					track[i].reused = nil
+					track[i].violationReasons = nil
+					track[i].hadEvidence = false
+					track[i].handoff = nil
+					invalidatedItems[ce.chk.ID] = true
+					finalPolicyReasons = append(finalPolicyReasons, badReason)
+					if deduped[ce.chk.ID] {
+						delete(deduped, ce.chk.ID)
+					}
+					continue
+				}
+			}
+			if item.Source == "reused" && track[i].reused != nil {
+				ev := track[i].reused
+				ok, reason := verifyReusedFresh(ev)
+				if !ok {
+					if allowRetry && !stopSchedule && !track[i].retried && !ce.rc.MissingEntry && ce.rc.AuthCode == "" && ce.rc.HasTrusted && ce.inputDigest != "" {
+						track[i].retried = true
+						resetItemForRetry(item, ce)
+						track[i].reused = nil
+						track[i].violationReasons = nil
+						track[i].hadEvidence = false
+						track[i].handoff = nil
+						executeEntry(i, ce, nil)
+						anyRetry = true
+					} else {
+						clearItemInvalid(item, ce, reason)
+						track[i].reused = nil
+						track[i].violationReasons = nil
+						track[i].hadEvidence = false
+						track[i].handoff = nil
+						invalidatedItems[ce.chk.ID] = true
+						if item.Required {
+							finalPolicyReasons = append(finalPolicyReasons, reason)
+						}
+					}
+				}
+				continue
+			}
+			if item.Source == "executed" {
+				ok, reason := verifyExecutedFresh(ce, ce.chk.ID)
+				if !ok {
+					clearItemInvalid(item, ce, reason)
+					track[i].violationReasons = nil
+					track[i].hadEvidence = false
+					track[i].handoff = nil
+					invalidatedItems[ce.chk.ID] = true
+					if item.Required {
+						finalPolicyReasons = append(finalPolicyReasons, reason)
+					}
+				}
+			}
+		}
+		if !anyRetry {
+			break
+		}
+	}
+	if deferredFallbackFailed {
+		invalidateRemoteDerived(remoteKindIncomplete, []string{deferredFallbackReason})
+		finalPolicyReasons = append(finalPolicyReasons, deferredFallbackReason)
+	}
+	if len(invalidatedItems) > 0 {
+		filtered := pending[:0]
+		for _, p := range pending {
+			if !invalidatedItems[p.itemID] {
+				filtered = append(filtered, p)
+			}
+		}
+		pending = filtered
+	}
+	if remotePlanned {
+		// Bind the scanner input handoff to the surviving local evidence and
+		// verify this snapshot/reference set once more before sealing.
+		if remoteScan != nil && (remoteScan.kind == remoteKindOK || remoteScan.kind == remoteKindGateError) && remoteScan.evidence != nil {
+			if handoffManifestDigest(collectHandoff()) != remoteScan.evidence.HandoffManifestDigest {
+				invalidateRemoteDerived(remoteKindIncomplete, []string{"input_changed"})
+				driftReasons = append(driftReasons, "input_changed")
+			}
+		}
+		preSealDriftReasons, preSealDriftAny := runInputDriftCheck()
+		if len(preSealDriftReasons) > 0 {
+			driftReasons = append(driftReasons, preSealDriftReasons...)
+		}
+		if preSealDriftAny {
+			invalidateRemoteDerived(remoteKindIncomplete, []string{"input_changed"})
+		}
+		if autoRun && autoState != nil {
+			if reason := a.autoAuthorizationFreshReason(autoState, project, root); reason != "" {
+				autoAuthFailed = true
+				invalidateRemoteWithReason(reason)
+			}
+		}
+		if len(deduped) > 0 && dedupAuthState != nil {
+			if reason := a.autoAuthorizationFreshReason(dedupAuthState, project, root); reason != "" {
+				invalidateRemoteWithReason(reason)
+				finalPolicyReasons = append(finalPolicyReasons, reason)
+			}
+		}
+		// Recheck fixed-at-start binding/trust state before sealing conclusions.
+		remoteResolved := a.resolveRemoteFromTask(project, remoteTask)
+		if remoteScan != nil && (remoteScan.kind == remoteKindOK || remoteScan.kind == remoteKindGateError) && !remoteStateAllowsScan(remoteResolved) {
+			invalidateRemoteDerived(remoteKindBlocked, remoteBlockReasons(remoteResolved))
+		}
 	} else {
+		driftReasons, driftAny = runInputDriftCheck()
 		authPrePublish, _ = localAuthorized()
 	}
-	// Recheck fixed-at-start binding/trust state before sealing conclusions.
 	remoteResolved := a.resolveRemoteFromTask(project, remoteTask)
-	if remoteScan != nil && (remoteScan.kind == remoteKindOK || remoteScan.kind == remoteKindGateError) && !remoteStateAllowsScan(remoteResolved) {
-		converted := makeRemoteOutcome(remoteKindBlocked, remoteBlockReasons(remoteResolved), nil, remoteScan.public.ScannerVersion)
-		remoteScan = &converted
-	}
 	// Stage pending receipts for surviving items in the hidden staging area,
 	// rechecking the latest trust policy and producer registration immediately
 	// before staging. Nothing is published to the discoverable sealed root yet.
@@ -1422,6 +1835,20 @@ func (a *App) RunCheck(req CheckRequest) core.CheckOutput {
 				track[i].violationReasons = nil
 			}
 		}
+	}
+	suppressReceipts := autoAuthFailed || deferredFallbackFailed
+	if remoteScan != nil {
+		for _, r := range remoteScan.public.Reasons {
+			switch r {
+			case "input_changed", "credential_changed", "binding_changed", "trust_changed", "trust_revoked", "trust_missing",
+				"trust_unverified", "authorization_changed", "scanner_changed", "untrusted_command", "identity_changed",
+				"canceled", "snapshot_error", "state_error", "cleanup_unconfirmed", "process_leak":
+				suppressReceipts = true
+			}
+		}
+	}
+	if suppressReceipts {
+		pending = nil
 	}
 	for _, pr := range pending {
 		var item *core.Item
@@ -1443,23 +1870,35 @@ func (a *App) RunCheck(req CheckRequest) core.CheckOutput {
 		if publishPresent {
 			publishDigest = core.DigestBytes(publishTrustRaw)
 		}
-		if publishErr != nil || !publishPresent || publishDigest != trustDigest {
+		publishEffectiveTP := (*core.TrustProject)(nil)
+		publishAccessReason := ""
+		if publishErr == nil && publishPresent && publishTrust != nil {
+			if tp, ok := publishTrust.Projects[project]; ok {
+				if etp, _, er := a.effectiveTrustForRoot(project, root, cfg, &tp); er == "" && etp != nil {
+					publishEffectiveTP = etp
+				} else {
+					publishAccessReason = "untrusted_command"
+				}
+			} else {
+				publishAccessReason = "untrusted_command"
+			}
+		}
+		if publishErr != nil || !publishPresent || publishDigest != trustDigest || publishAccessReason != "" {
 			badReason := "untrusted_command"
-			if publishErr == nil && publishPresent && publishTrust != nil {
-				if tp, ok := publishTrust.Projects[project]; ok {
-					tpCopy := tp
-					rc2 := resolveCheckPolicy(root, cfg, &tpCopy, ce.chk, snap)
-					equiv := policyEquivalent(ce.rc, rc2)
-					if rc2.Req.Required {
-						item.Required = true
-					}
-					if rc2.AuthCode == "" && rc2.HasTrusted && equiv {
-						// Equivalent trusted policy (raw rewrite only): continue to registration check.
-						publishErr = nil
-						badReason = ""
-					} else if rc2.AuthCode != "" {
-						badReason = rc2.AuthCode
-					}
+			if publishAccessReason != "" {
+				badReason = publishAccessReason
+			} else if publishErr == nil && publishPresent && publishTrust != nil && publishEffectiveTP != nil {
+				rc2 := resolveCheckPolicy(root, cfg, publishEffectiveTP, ce.chk, snap)
+				equiv := policyEquivalent(ce.rc, rc2)
+				if rc2.Req.Required {
+					item.Required = true
+				}
+				if rc2.AuthCode == "" && rc2.HasTrusted && equiv {
+					// Equivalent trusted policy (raw rewrite only): continue to registration check.
+					publishErr = nil
+					badReason = ""
+				} else if rc2.AuthCode != "" {
+					badReason = rc2.AuthCode
 				}
 			}
 			if badReason != "" {
@@ -1532,10 +1971,7 @@ func (a *App) RunCheck(req CheckRequest) core.CheckOutput {
 	}
 	if postSealDriftAny {
 		finalInvalidation = true
-		if remoteScan != nil && (remoteScan.kind == remoteKindOK || remoteScan.kind == remoteKindGateError) {
-			over := makeRemoteOutcome(remoteKindIncomplete, []string{"input_changed"}, nil, remoteScan.public.ScannerVersion)
-			remoteScan = &over
-		}
+		invalidateRemoteDerived(remoteKindIncomplete, []string{"input_changed"})
 	}
 	finalAuthOK, finalAuthReason := localAuthorized()
 	if authPrePublish && !finalAuthOK {
@@ -1557,14 +1993,12 @@ func (a *App) RunCheck(req CheckRequest) core.CheckOutput {
 	}
 	if !finalAuthOK {
 		finalInvalidation = true
-		if remoteScan != nil && (remoteScan.kind == remoteKindOK || remoteScan.kind == remoteKindGateError) {
-			reason := finalAuthReason
-			if reason == "" {
-				reason = "untrusted_command"
-			}
-			over := makeRemoteOutcome(remoteKindIncomplete, []string{reason}, nil, remoteScan.public.ScannerVersion)
-			remoteScan = &over
-		} else if remoteScan != nil {
+		reason := finalAuthReason
+		if reason == "" {
+			reason = "untrusted_command"
+		}
+		invalidateRemoteWithReason(reason)
+		if remoteScan != nil && !(remoteScan.kind == remoteKindOK || remoteScan.kind == remoteKindGateError) {
 			remoteScan.credentialResolved = false
 			remoteScan.credentialDigest = ""
 			remoteScan.credentialProject = ""
@@ -1572,18 +2006,31 @@ func (a *App) RunCheck(req CheckRequest) core.CheckOutput {
 			remoteScan.credentialKey = ""
 		}
 	}
-	if finalAuthOK && req.RemoteScan {
+	if authPrePublish && (autoRun || len(deduped) > 0) {
+		reason := ""
+		if autoRun && autoState != nil {
+			reason = a.autoAuthorizationFreshReason(autoState, project, root)
+		}
+		if reason == "" && len(deduped) > 0 && dedupAuthState != nil {
+			reason = a.autoAuthorizationFreshReason(dedupAuthState, project, root)
+		}
+		if reason != "" {
+			finalInvalidation = true
+			autoAuthFailed = true
+			invalidateRemoteWithReason(reason)
+			finalPolicyReasons = append(finalPolicyReasons, reason)
+		}
+	}
+	if finalAuthOK && remoteScan != nil {
 		remoteResolved = a.resolveRemoteFromTask(project, remoteTask)
 		if remoteScan != nil && (remoteScan.kind == remoteKindOK || remoteScan.kind == remoteKindGateError) && !remoteStateAllowsScan(remoteResolved) {
 			finalInvalidation = true
-			converted := makeRemoteOutcome(remoteKindBlocked, remoteBlockReasons(remoteResolved), nil, remoteScan.public.ScannerVersion)
-			remoteScan = &converted
+			invalidateRemoteDerived(remoteKindBlocked, remoteBlockReasons(remoteResolved))
 		}
 		if remoteScan != nil && (remoteScan.kind == remoteKindOK || remoteScan.kind == remoteKindGateError) {
 			if reason := a.remoteCredentialChangedReason(project, remoteScan); reason != "" {
 				finalInvalidation = true
-				over := makeRemoteOutcome(remoteKindIncomplete, []string{reason}, nil, remoteScan.public.ScannerVersion)
-				remoteScan = &over
+				invalidateRemoteWithReason(reason)
 			}
 		}
 	}
@@ -1681,7 +2128,7 @@ func (a *App) RunCheck(req CheckRequest) core.CheckOutput {
 			}
 		}
 	}
-	if remoteRequiredUnmet && !remoteSatisfied && remoteResolved.State != "selected" {
+	if remoteRequiredUnmet && !remoteSatisfied {
 		incompleteBlocking = true
 		addReason("remote_required")
 	}

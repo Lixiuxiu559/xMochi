@@ -44,14 +44,27 @@ type Check struct {
 	Metrics        []MetricReq     `json:"metrics,omitempty"`
 	Attachments    []AttachmentReq `json:"attachments,omitempty"`
 	RemoteRequired bool            `json:"remoteRequired,omitempty"`
+	// ProjectMetric declares an independent check whose definition is the
+	// Sonar project's overall gate metric only. It declares no file scope or
+	// coverage claim and must not be used for file-scoped checks.
+	ProjectMetric bool `json:"projectMetric,omitempty"`
 }
 
 type Config struct {
-	Schema  int      `json:"schema"`
-	Project string   `json:"project"`
-	Target  *string  `json:"target"`
-	Modules []Module `json:"modules"`
-	Checks  []Check  `json:"checks"`
+	Schema  int                `json:"schema"`
+	Project string             `json:"project"`
+	Target  *string            `json:"target"`
+	Modules []Module           `json:"modules"`
+	Checks  []Check            `json:"checks"`
+	Sonar   *PublicSonarTarget `json:"sonar,omitempty"`
+}
+
+// PublicSonarTarget carries only public service/key selection in the
+// repository configuration. It never contains credentials and never
+// authorizes any remote action by itself.
+type PublicSonarTarget struct {
+	Service string `json:"service"`
+	Key     string `json:"key"`
 }
 
 type TrustCheck struct {
@@ -445,8 +458,35 @@ type Plan struct {
 	Trust       TrustFile  `json:"trust"`
 	TrustDigest string     `json:"trustDigest"`
 	BaselineRev *int       `json:"baselineRevision"`
+	Worktree    string     `json:"worktree,omitempty"`
 	Items       []PlanItem `json:"items"`
 	Digest      string     `json:"planDigest"`
+}
+
+// WorktreeIdentity describes one Git-registered worktree and its repository
+// common-directory real identity. It is derived only from Git metadata.
+type WorktreeIdentity struct {
+	Root         string
+	TopLevel     string
+	GitDir       string
+	CommonDir    string
+	RepoIdentity string
+	IsMain       bool
+	WorktreeName string
+}
+
+// RepoAuthorization is the protected, out-of-workspace, explicitly selected
+// authorization allowing registered worktrees of the same trusted Git
+// repository (common-directory identity) to reuse the project's trusted
+// execution and upload boundaries.
+type RepoAuthorization struct {
+	Schema        int    `json:"schema"`
+	Project       string `json:"project"`
+	Root          string `json:"root"`
+	RepoCommonDir string `json:"repoCommonDir"`
+	RepoIdentity  string `json:"repoIdentity"`
+	Enabled       bool   `json:"enabled"`
+	Revision      int    `json:"revision"`
 }
 
 // ---- sonar offline model ------------------------------------------------
@@ -483,6 +523,41 @@ type CredentialRecord struct {
 	Identity string
 	Scopes   []string
 	Token    string
+}
+
+// AutoScanAuthorization is the protected, out-of-workspace, explicitly
+// selected authorization that lets an ordinary check/recheck run one Sonar
+// upload for the fixed project target and scanner. It is never inferred from
+// a binding, repository configuration, or environment variables.
+type AutoScanAuthorization struct {
+	Schema           int                      `json:"schema"`
+	Project          string                   `json:"project"`
+	Root             string                   `json:"root"`
+	Service          string                   `json:"service"`
+	Key              string                   `json:"key"`
+	BindingRevision  int                      `json:"bindingRevision"`
+	TrustRevision    int                      `json:"trustRevision"`
+	Scanner          string                   `json:"scanner"`
+	ScannerDigest    string                   `json:"scannerDigest"`
+	Enabled          bool                     `json:"enabled"`
+	Revision         int                      `json:"revision"`
+	RepoCommonDir    string                   `json:"repoCommonDir,omitempty"`
+	RepoIdentity     string                   `json:"repoIdentity,omitempty"`
+	RepoAuthRevision int                      `json:"repoAuthRevision,omitempty"`
+	Mappings         []AutoEquivalenceMapping `json:"mappings"`
+}
+
+// AutoEquivalenceMapping is one explicitly selected, authorization-version
+// bound mapping for a pure project-wide single-metric threshold check.
+type AutoEquivalenceMapping struct {
+	Check                 string `json:"check"`
+	SemanticDigest        string `json:"semanticDigest"`
+	MetricName            string `json:"metricName"`
+	SonarMetricKey        string `json:"sonarMetricKey"`
+	Unit                  string `json:"unit"`
+	Precision             int    `json:"precision"`
+	Scope                 string `json:"scope"`
+	AuthorizationRevision int    `json:"authorizationRevision"`
 }
 
 type FactRecord struct {

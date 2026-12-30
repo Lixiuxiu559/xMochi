@@ -124,3 +124,10 @@ func checkOwnerOnlyFilePlatform(path string, fi os.FileInfo) error {
 	}
 	return nil
 }
+
+func directoryIdentityKey(path string, fi os.FileInfo) string {
+	if fi == nil {
+		return ""
+	}
+	return path
+}

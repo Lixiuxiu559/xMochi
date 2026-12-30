@@ -130,7 +130,7 @@ func runSonar(a *app.App, env *adapter.Env, jsonMode bool, runID string, args []
 			fmt.Print(renderMap("sonar "+sub, out))
 		}
 		return mapExit(out)
-	case "trust", "revoke", "bind", "unbind":
+	case "trust", "revoke", "bind", "unbind", "authorize", "unauthorize", "map", "unmap":
 		out := a.RunSonar(sub, rest, runID)
 		if jsonMode {
 			outJSON(out)
@@ -155,4 +155,24 @@ func mapExit(v any) int {
 		}
 	}
 	return 2
+}
+
+func runRepo(a *app.App, env *adapter.Env, jsonMode bool, runID string, args []string) int {
+	if len(args) == 0 {
+		return usageError(jsonMode, "repo", runID, "missing repo subcommand")
+	}
+	sub := args[0]
+	rest := args[1:]
+	switch sub {
+	case "authorize", "revoke", "status":
+		out := a.RunRepo(sub, rest, runID)
+		if jsonMode {
+			outJSON(out)
+		} else {
+			fmt.Print(renderMap("repo "+sub, out))
+		}
+		return mapExit(out)
+	default:
+		return usageError(jsonMode, "repo", runID, "unknown repo subcommand: "+sub)
+	}
 }

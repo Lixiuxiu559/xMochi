@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"os"
 	"path/filepath"
+	"sort"
 	"strconv"
 	"strings"
 
@@ -233,6 +234,196 @@ func (e *Env) WriteBinding(br *core.BindingRecord) error {
 	}
 	_, werr := WriteFileAtomic(e.StateDir, "sonar/bindings/"+br.Project+".json", append(b, '\n'), 0o600)
 	return werr
+}
+
+func (e *Env) autoAuthorizationPath(project string) string {
+	return filepath.Join(e.StateDir, "sonar", "auto", project+".json")
+}
+
+// ReadAutoAuthorization reads the protected per-project automatic Sonar
+// authorization record. A missing record is reported as (nil, nil); malformed
+// or unsafe records are rejected without guessing an equivalent target.
+func (e *Env) ReadAutoAuthorization(project string) (*core.AutoScanAuthorization, error) {
+	if !SafeSegment(project) {
+		return nil, xerr("remote_authorization_invalid", "invalid project segment")
+	}
+	if ok, serr := e.stateDirExistsAndSafe(); serr != nil {
+		return nil, xerr("remote_authorization_invalid", "state directory unverified")
+	} else if !ok {
+		return nil, nil
+	}
+	p := e.autoAuthorizationPath(project)
+	if err := e.CheckProtected(p, true); err != nil {
+		if os.IsNotExist(unwrapPathErr(err)) {
+			return nil, nil
+		}
+		return nil, xerr("remote_authorization_invalid", "authorization path rejected")
+	}
+	data, err := readNoSymlink(p, maxJSONBytes)
+	if err != nil {
+		if os.IsNotExist(unwrapPathErr(err)) {
+			return nil, nil
+		}
+		return nil, xerr("remote_authorization_invalid", "authorization record unreadable")
+	}
+	rec, xe := parseAutoAuthorization(data)
+	if xe != nil {
+		return nil, xerr("remote_authorization_invalid", xe.Error())
+	}
+	if rec.Project != project {
+		return nil, xerr("remote_authorization_invalid", "authorization project does not match")
+	}
+	return rec, nil
+}
+
+func (e *Env) WriteAutoAuthorization(rec *core.AutoScanAuthorization) error {
+	if rec == nil || rec.Schema != 1 || !SafeSegment(rec.Project) {
+		return xerr("remote_authorization_invalid", "invalid authorization record")
+	}
+	if rec.Mappings == nil {
+		rec.Mappings = []core.AutoEquivalenceMapping{}
+	}
+	sort.Slice(rec.Mappings, func(i, j int) bool { return rec.Mappings[i].Check < rec.Mappings[j].Check })
+	b, err := json.MarshalIndent(rec, "", "  ")
+	if err != nil {
+		return err
+	}
+	if err := e.EnsureStateDir(); err != nil {
+		return err
+	}
+	_, werr := WriteFileAtomic(e.StateDir, "sonar/auto/"+rec.Project+".json", append(b, '\n'), 0o600)
+	return werr
+}
+
+func parseAutoAuthorization(raw []byte) (*core.AutoScanAuthorization, *XError) {
+	v, e := sj.Parse(raw)
+	if e != nil {
+		return nil, fromSJ(e)
+	}
+	o, e := sj.AsObject(v, "$")
+	if e != nil {
+		return nil, fromSJ(e)
+	}
+	required := []string{"schema", "project", "root", "service", "key", "bindingRevision", "trustRevision", "scanner", "scannerDigest", "enabled", "revision", "mappings"}
+	allowed := append(append([]string{}, required...), "repoCommonDir", "repoIdentity", "repoAuthRevision")
+	if xe := requireKeys(o, "$", allowed, required); xe != nil {
+		return nil, xe
+	}
+	schema, _, xe := getInt(o, "schema", "$", true)
+	if xe != nil {
+		return nil, xe
+	}
+	if schema != 1 {
+		return nil, xerr("unsupported_schema", "unsupported auto authorization schema")
+	}
+	r := &core.AutoScanAuthorization{Schema: 1, Mappings: []core.AutoEquivalenceMapping{}}
+	var err *sj.Error
+	if r.Project, err = sj.AsString(o["project"], "$.project"); err != nil {
+		return nil, fromSJ(err)
+	}
+	if r.Root, err = sj.AsString(o["root"], "$.root"); err != nil {
+		return nil, fromSJ(err)
+	}
+	if r.Service, err = sj.AsString(o["service"], "$.service"); err != nil {
+		return nil, fromSJ(err)
+	}
+	if r.Key, err = sj.AsString(o["key"], "$.key"); err != nil {
+		return nil, fromSJ(err)
+	}
+	if r.Scanner, err = sj.AsString(o["scanner"], "$.scanner"); err != nil {
+		return nil, fromSJ(err)
+	}
+	if r.ScannerDigest, err = sj.AsString(o["scannerDigest"], "$.scannerDigest"); err != nil {
+		return nil, fromSJ(err)
+	}
+	if r.BindingRevision, _, xe = getInt(o, "bindingRevision", "$", true); xe != nil {
+		return nil, xe
+	}
+	if r.TrustRevision, _, xe = getInt(o, "trustRevision", "$", true); xe != nil {
+		return nil, xe
+	}
+	if r.Revision, _, xe = getInt(o, "revision", "$", true); xe != nil {
+		return nil, xe
+	}
+	if r.Enabled, xe = getBool(o, "enabled", "$", true, false); xe != nil {
+		return nil, xe
+	}
+	if r.RepoCommonDir, _, xe = getStr(o, "repoCommonDir", "$", false, ""); xe != nil {
+		return nil, xe
+	}
+	if r.RepoIdentity, _, xe = getStr(o, "repoIdentity", "$", false, ""); xe != nil {
+		return nil, xe
+	}
+	if v, ok := o["repoAuthRevision"]; ok {
+		if r.RepoAuthRevision, _, xe = getInt(o, "repoAuthRevision", "$", true); xe != nil {
+			return nil, xe
+		}
+		_ = v
+	}
+	if r.Project == "" || !SafeSegment(r.Project) || r.Root == "" || !filepath.IsAbs(r.Root) ||
+		r.Service == "" || r.Key == "" || r.Scanner == "" || !filepath.IsAbs(r.Scanner) || !isHex64(r.ScannerDigest) ||
+		r.BindingRevision < 0 || r.TrustRevision < 0 || r.Revision < 1 {
+		return nil, xerr("invalid_value", "auto authorization fields invalid")
+	}
+	if r.RepoAuthRevision > 0 || r.RepoIdentity != "" || r.RepoCommonDir != "" {
+		if r.RepoAuthRevision < 1 || !isHex64(r.RepoIdentity) || r.RepoCommonDir == "" || !filepath.IsAbs(r.RepoCommonDir) {
+			return nil, xerr("invalid_value", "auto authorization repo binding fields invalid")
+		}
+	}
+	arr, e := sj.AsArray(o["mappings"], "$.mappings")
+	if e != nil {
+		return nil, fromSJ(e)
+	}
+	if len(arr) > 256 {
+		return nil, xerr("invalid_value", "too many mappings")
+	}
+	seen := map[string]bool{}
+	for i, x := range arr {
+		p := "$.mappings[" + strconv.Itoa(i) + "]"
+		mo, e := sj.AsObject(x, p)
+		if e != nil {
+			return nil, fromSJ(e)
+		}
+		ma := []string{"check", "semanticDigest", "metricName", "sonarMetricKey", "unit", "precision", "scope", "authorizationRevision"}
+		if xe := requireKeys(mo, p, ma, ma); xe != nil {
+			return nil, xe
+		}
+		m := core.AutoEquivalenceMapping{}
+		if m.Check, err = sj.AsString(mo["check"], p+".check"); err != nil {
+			return nil, fromSJ(err)
+		}
+		if m.SemanticDigest, err = sj.AsString(mo["semanticDigest"], p+".semanticDigest"); err != nil {
+			return nil, fromSJ(err)
+		}
+		if m.MetricName, err = sj.AsString(mo["metricName"], p+".metricName"); err != nil {
+			return nil, fromSJ(err)
+		}
+		if m.SonarMetricKey, err = sj.AsString(mo["sonarMetricKey"], p+".sonarMetricKey"); err != nil {
+			return nil, fromSJ(err)
+		}
+		if m.Unit, err = sj.AsString(mo["unit"], p+".unit"); err != nil {
+			return nil, fromSJ(err)
+		}
+		if m.Scope, err = sj.AsString(mo["scope"], p+".scope"); err != nil {
+			return nil, fromSJ(err)
+		}
+		if m.Precision, _, xe = getInt(mo, "precision", p, true); xe != nil {
+			return nil, xe
+		}
+		if m.AuthorizationRevision, _, xe = getInt(mo, "authorizationRevision", p, true); xe != nil {
+			return nil, xe
+		}
+		if !SafeSegment(m.Check) || seen[m.Check] {
+			return nil, xerr("invalid_value", "mapping check invalid or duplicated")
+		}
+		seen[m.Check] = true
+		if !isHex64(m.SemanticDigest) || m.MetricName == "" || m.SonarMetricKey == "" ||
+			m.Unit == "" || m.Precision < 0 || m.Precision > 18 || m.Scope != "project" || m.AuthorizationRevision < 1 {
+			return nil, xerr("invalid_value", "mapping fields invalid")
+		}
+		r.Mappings = append(r.Mappings, m)
+	}
+	return r, nil
 }
 
 func (e *Env) ReadFacts(project, source, service, key string) ([]core.FactRecord, error) {

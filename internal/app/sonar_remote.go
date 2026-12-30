@@ -51,8 +51,9 @@ var (
 )
 
 type remoteScanOutcome struct {
-	kind   string
-	public core.RemoteRun
+	kind     string
+	public   core.RemoteRun
+	evidence *remoteEquivEvidence
 
 	credentialResolved bool
 	credentialDigest   string
@@ -144,6 +145,12 @@ func remoteNextFor(reasons []string) string {
 		return "本机隔离运行目录或快照不可用；修正私有状态/缓存目录后重试。"
 	case "untrusted_command":
 		return "工作区或项目未获本机受信策略授权，或授权在运行中已变化；先完成工作区外受信策略核准再重新检查。"
+	case "authorization_changed", "remote_authorization_missing", "remote_authorization_invalid":
+		return "自动远端授权在运行中已撤销、改绑或变更；本次未继续上传或采信旧远端结果，请核对当前授权后重新发起。"
+	case "scanner_changed":
+		return "受信 Scanner 路径或内容在运行中发生变化；已停止本次远端动作，请重新授权并重新发起。"
+	case "unsupported_coverage_format":
+		return "覆盖率附件声明了未知格式；仅支持通用 XML、JaCoCo XML 与 JS/TS LCOV 对应的明确 kind，未上传。"
 	case "input_changed":
 		return "本次输入快照在等待期间发生变化；本地结果已保留但旧远端结论不再有效，请重新采集后再检查。"
 	case "unavailable":
@@ -155,9 +162,6 @@ func remoteNextFor(reasons []string) string {
 
 func remoteStateAllowsScan(st core.RemoteStatus) bool {
 	if st.State == "unverified" && len(st.Reasons) == 1 && st.Reasons[0] == remoteReasonFactMissing {
-		return true
-	}
-	if st.State == "selected" && len(st.Reasons) == 0 {
 		return true
 	}
 	return false
@@ -472,7 +476,7 @@ func stopOutcome(m *remoteMonitor, version *string) (remoteScanOutcome, bool) {
 	return remoteScanOutcome{}, false
 }
 
-func (a *App) runRemoteScan(project string, task core.RemoteTask, snap *core.Snapshot, runID string, req CheckRequest, authCheck func() (bool, string)) (out remoteScanOutcome) {
+func (a *App) runRemoteScan(project string, task core.RemoteTask, snap *core.Snapshot, runID string, req CheckRequest, authCheck func() (bool, string), driftCheck func() bool, handoff []scanHandoffArtifact) (out remoteScanOutcome) {
 	authDenied := func() (remoteScanOutcome, bool) {
 		if authCheck == nil {
 			return remoteScanOutcome{}, false
@@ -593,22 +597,56 @@ func (a *App) runRemoteScan(project string, task core.RemoteTask, snap *core.Sna
 		}
 		return "", nil
 	}
-	checkAuthAndCredential := func() (string, []string) {
-		if kind, reasons := checkAuthOnly(); len(reasons) > 0 {
-			return kind, reasons
-		}
-		return checkCredential()
-	}
 	scanner, spathReason := scannerPathResolve(req.Scanner)
 	if spathReason != "" {
 		return makeRemoteOutcome(remoteKindBlocked, []string{spathReason}, nil, nil)
+	}
+	scannerResolved, scannerDigest, sfpReason := scannerFingerprint(req.Scanner)
+	if sfpReason != "" {
+		return makeRemoteOutcome(remoteKindBlocked, []string{sfpReason}, nil, nil)
+	}
+	if scannerResolved != scanner {
+		scanner = scannerResolved
+	}
+	scannerStamp, stampReason := scannerStampNow(scanner)
+	if stampReason != "" {
+		return makeRemoteOutcome(remoteKindBlocked, []string{"scanner_invalid"}, nil, nil)
+	}
+	checkScanner := func() (string, []string) {
+		cur, reason := scannerPathResolve(scanner)
+		if reason != "" || cur != scannerStamp.resolved {
+			return remoteKindIncomplete, []string{"scanner_changed"}
+		}
+		st, sreason := scannerStampNow(scanner)
+		if sreason != "" || st.resolved != scannerStamp.resolved || st.size != scannerStamp.size || !st.modTime.Equal(scannerStamp.modTime) {
+			return remoteKindIncomplete, []string{"scanner_changed"}
+		}
+		return "", nil
+	}
+	checkDrift := func() (string, []string) {
+		if driftCheck != nil && driftCheck() {
+			return remoteKindIncomplete, []string{"input_changed"}
+		}
+		return "", nil
+	}
+	checkRuntime := func() (string, []string) {
+		if kind, reasons := checkAuthOnly(); len(reasons) > 0 {
+			return kind, reasons
+		}
+		if kind, reasons := checkCredential(); len(reasons) > 0 {
+			return kind, reasons
+		}
+		if kind, reasons := checkScanner(); len(reasons) > 0 {
+			return kind, reasons
+		}
+		return checkDrift()
 	}
 	timeout := req.RemoteTimeout
 	if timeout <= 0 {
 		timeout = defaultRemoteTimeout
 	}
 	deadline := time.Now().Add(timeout)
-	ctx, mon := a.startRemoteMonitor(project, task, req.Cancel, checkAuthOnly)
+	ctx, mon := a.startRemoteMonitor(project, task, req.Cancel, checkRuntime)
 	defer mon.stop()
 	checkStop := func(version *string) (remoteScanOutcome, bool) {
 		if req.Cancel != nil {
@@ -621,7 +659,7 @@ func (a *App) runRemoteScan(project string, task core.RemoteTask, snap *core.Sna
 		if out, ok := stopOutcome(mon, version); ok {
 			return out, true
 		}
-		if kind, reasons := checkAuthAndCredential(); len(reasons) > 0 {
+		if kind, reasons := checkRuntime(); len(reasons) > 0 {
 			mon.setKind(kind, reasons)
 			return makeRemoteOutcome(kind, reasons, nil, version), true
 		}
@@ -785,6 +823,22 @@ func (a *App) runRemoteScan(project string, task core.RemoteTask, snap *core.Sna
 	if err := os.RemoveAll(filepath.Join(scanSource, ".scannerwork")); err != nil {
 		return makeRemoteOutcome(remoteKindBlocked, []string{"state_error"}, nil, versionPtr)
 	}
+	expectedManifest := snapshotScannerManifest(snap)
+	actualManifest, merr := manifestFromDirectory(scanSource)
+	if merr != nil || !sameManifest(expectedManifest, actualManifest) {
+		return makeRemoteOutcome(remoteKindIncomplete, []string{"snapshot_error"}, nil, versionPtr)
+	}
+	sourceManifestDigest := manifestDigestFromMap(expectedManifest)
+	handoffRoot := filepath.Join(scratch, "coverage-handoff")
+	handoffPaths, herr := writeScanHandoff(handoffRoot, handoff)
+	if herr != nil {
+		return makeRemoteOutcome(remoteKindIncomplete, []string{"state_error"}, nil, versionPtr)
+	}
+	handoffDigest := handoffManifestDigest(handoff)
+	scannerInput := scannerInputDigest(sourceManifestDigest, handoffDigest, versionStr, baseURL, key)
+	if sourceManifestDigest == "" || handoffDigest == "" || scannerInput == "" {
+		return makeRemoteOutcome(remoteKindIncomplete, []string{"snapshot_error"}, nil, versionPtr)
+	}
 	// Synchronous confirmation immediately after materialization and before
 	// any command/env construction for the Scanner: never rely only on the
 	// background monitor between snapshot materialization and process launch.
@@ -799,6 +853,7 @@ func (a *App) runRemoteScan(project string, task core.RemoteTask, snap *core.Sna
 		"-Dsonar.working.directory=" + scanWork,
 		"-Dsonar.scm.disabled=true",
 	}
+	args = append(args, coverageScannerArgs(handoffPaths)...)
 	extraEnv := []string{"SONAR_TOKEN=" + cred.Token, "SONAR_HOST_URL=" + baseURL}
 	if !time.Now().Before(deadline) {
 		return makeRemoteOutcome(remoteKindIncomplete, []string{"remote_timeout"}, nil, versionPtr)
@@ -991,7 +1046,15 @@ func (a *App) runRemoteScan(project string, task core.RemoteTask, snap *core.Sna
 	}
 	var gateDoc struct {
 		ProjectStatus *struct {
-			Status string `json:"status"`
+			Status            string `json:"status"`
+			IgnoredConditions *bool  `json:"ignoredConditions"`
+			Conditions        []struct {
+				Status         string `json:"status"`
+				MetricKey      string `json:"metricKey"`
+				Comparator     string `json:"comparator"`
+				ErrorThreshold string `json:"errorThreshold"`
+				ActualValue    string `json:"actualValue"`
+			} `json:"conditions"`
 		} `json:"projectStatus"`
 	}
 	if err := json.Unmarshal(body, &gateDoc); err != nil || gateDoc.ProjectStatus == nil || gateDoc.ProjectStatus.Status == "" {
@@ -1000,13 +1063,33 @@ func (a *App) runRemoteScan(project string, task core.RemoteTask, snap *core.Sna
 	if out, stop := checkStop(versionPtr); stop {
 		return out
 	}
+	ev := &remoteEquivEvidence{
+		TaskID: taskID, AnalysisID: analysisID, GateStatus: gateDoc.ProjectStatus.Status,
+		SnapshotManifestDigest: sourceManifestDigest, HandoffManifestDigest: handoffDigest,
+		ScannerInputDigest: scannerInput, ScannerVersion: versionStr,
+		ScannerResolved: scannerResolved, ScannerDigest: scannerDigest,
+	}
+	if gateDoc.ProjectStatus.IgnoredConditions != nil {
+		ev.IgnoredConditionsPresent = true
+		ev.IgnoredConditions = *gateDoc.ProjectStatus.IgnoredConditions
+	}
+	for _, c := range gateDoc.ProjectStatus.Conditions {
+		ev.Conditions = append(ev.Conditions, remoteGateCondition{
+			Status: c.Status, MetricKey: c.MetricKey, Comparator: c.Comparator,
+			ErrorThreshold: c.ErrorThreshold, ActualValue: c.ActualValue,
+		})
+	}
 	switch gateDoc.ProjectStatus.Status {
 	case "OK":
 		gate := "OK"
-		return makeRemoteOutcome(remoteKindOK, nil, &gate, versionPtr)
+		r := makeRemoteOutcome(remoteKindOK, nil, &gate, versionPtr)
+		r.evidence = ev
+		return r
 	case "ERROR":
 		gate := "ERROR"
-		return makeRemoteOutcome(remoteKindGateError, []string{remoteReasonGateFailed}, &gate, versionPtr)
+		r := makeRemoteOutcome(remoteKindGateError, []string{remoteReasonGateFailed}, &gate, versionPtr)
+		r.evidence = ev
+		return r
 	default:
 		return makeRemoteOutcome(remoteKindIncomplete, []string{"gate_unknown"}, nil, versionPtr)
 	}

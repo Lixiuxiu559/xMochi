@@ -572,7 +572,7 @@ func (a *App) RunProposal(req ProposalRequest) core.BaselineProposalOutput {
 	tests := testObjects(expected)
 	fullStr := "full"
 	fullScope := core.PlanScope{Requested: "full", Actual: &fullStr}
-	_, inputBytes, inputDigest, ierr := buildLogicalInput(root, cfg, histSnap, chk, rcHist, expected, tests, nil, fullScope, nil)
+	_, inputBytes, inputDigest, ierr := buildLogicalInput(root, cfg, histSnap, chk, rcHist, expected, tests, nil, fullScope, nil, "", "")
 	if ierr != nil {
 		hint := proposalFailureHint{}
 		if ierr.Code == "missing_input" {

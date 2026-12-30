@@ -736,7 +736,7 @@ func (e *Env) LoadPlanFile(path string) (*core.Plan, error) {
 	if e2 != nil {
 		return nil, fromSJ(e2)
 	}
-	if xe := requireKeys(root, "$", []string{"schema", "run", "project", "scope", "config", "trust", "trustDigest", "baselineRevision", "items", "planDigest"}, []string{"schema", "run", "project", "scope", "config", "trust", "trustDigest", "items", "planDigest"}); xe != nil {
+	if xe := requireKeys(root, "$", []string{"schema", "run", "project", "scope", "config", "trust", "trustDigest", "baselineRevision", "worktree", "items", "planDigest"}, []string{"schema", "run", "project", "scope", "config", "trust", "trustDigest", "items", "planDigest"}); xe != nil {
 		return nil, xe
 	}
 	so, e2 := sj.AsObject(root["scope"], "$.scope")

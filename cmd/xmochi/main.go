@@ -105,6 +105,8 @@ func run(args []string) int {
 		return runBaseline(a, env, jsonMode, runID, rest)
 	case "sonar":
 		return runSonar(a, env, jsonMode, runID, rest)
+	case "repo":
+		return runRepo(a, env, jsonMode, runID, rest)
 	case "update":
 		return runUpdate(jsonMode, runID, rest)
 	case "version", "--version", "-version":
@@ -310,6 +312,8 @@ Usage:
   xmochi [--json] check ... --remote-scan [--scanner ABS] [--remote-timeout DURATION]
   xmochi [--json] baseline propose --history REV --check ID
   xmochi [--json] sonar list|status|trust ID ORIGIN|revoke ID|bind ID KEY|unbind
+  xmochi [--json] sonar authorize ABS | unauthorize | map CHECK SONAR_METRIC_KEY UNIT | unmap CHECK
+  xmochi [--json] repo authorize|revoke|status
   xmochi [--json] update
   xmochi [--json] version
 `

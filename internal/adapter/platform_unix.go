@@ -4,6 +4,7 @@ package adapter
 
 import (
 	"errors"
+	"fmt"
 	"os"
 	"strings"
 	"syscall"
@@ -112,4 +113,14 @@ func fileSnapshotMode(rel string, fi os.FileInfo) string {
 		return "100755"
 	}
 	return "100644"
+}
+
+func directoryIdentityKey(_ string, fi os.FileInfo) string {
+	if fi == nil {
+		return ""
+	}
+	if st, ok := fi.Sys().(*syscall.Stat_t); ok {
+		return fmt.Sprintf("%d:%d", st.Dev, st.Ino)
+	}
+	return ""
 }
