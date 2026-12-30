@@ -442,15 +442,15 @@ func (a *App) startRemoteMonitor(project string, task core.RemoteTask, reqCancel
 	}()
 	go func() {
 		defer m.wg.Done()
-		ticker := time.NewTicker(30 * time.Millisecond)
-		defer ticker.Stop()
+		timer := time.NewTimer(30 * time.Millisecond)
+		defer timer.Stop()
 		for {
 			select {
 			case <-m.stopCh:
 				return
 			case <-ctx.Done():
 				return
-			case <-ticker.C:
+			case <-timer.C:
 				if extraCheck != nil {
 					if kind, reasons := extraCheck(); len(reasons) > 0 {
 						m.setKind(kind, reasons)
@@ -458,11 +458,13 @@ func (a *App) startRemoteMonitor(project string, task core.RemoteTask, reqCancel
 					}
 				}
 				st := a.resolveRemoteFromTask(project, task)
-				if remoteStateAllowsScan(st) {
-					continue
+				if !remoteStateAllowsScan(st) {
+					m.set(remoteBlockReasons(st))
+					return
 				}
-				m.set(remoteBlockReasons(st))
-				return
+				// Reset only after this round finishes so a slow check cannot
+				// leave a queued tick that immediately spins the next round.
+				timer.Reset(30 * time.Millisecond)
 			}
 		}
 	}()

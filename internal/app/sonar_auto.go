@@ -151,16 +151,23 @@ func (a *App) validateAutoAuthorizationIdentity(project, root string, rec *core.
 			rec.RepoAuthRevision != repoRec.Revision || rec.RepoIdentity != repoRec.RepoIdentity || rec.RepoCommonDir != repoRec.RepoCommonDir {
 			return scannerStamp{}, "authorization_changed"
 		}
-		info, reason := a.b.WorktreeRepoIdentity(root)
-		if reason != "" || info == nil || info.RepoIdentity != repoRec.RepoIdentity || info.CommonDir != repoRec.RepoCommonDir {
+		if canonicalPath(rec.Root) == canonicalPath(root) {
+			info, reason := a.b.WorktreeRepoIdentity(root)
+			if reason != "" || info == nil || info.RepoIdentity != repoRec.RepoIdentity || info.CommonDir != repoRec.RepoCommonDir {
+				return scannerStamp{}, "authorization_changed"
+			}
+		} else {
+			share, reason := a.sharedRepoAccess(project, root, rec.Root)
+			if reason != "" || share == nil || !share.Shared ||
+				share.Identity != repoRec.RepoIdentity || share.CommonDir != repoRec.RepoCommonDir {
+				return scannerStamp{}, "authorization_changed"
+			}
+		}
+	} else {
+		if rec.RepoAuthRevision > 0 || rec.RepoIdentity != "" || rec.RepoCommonDir != "" {
 			return scannerStamp{}, "authorization_changed"
 		}
-	} else if rec.RepoAuthRevision > 0 || rec.RepoIdentity != "" || rec.RepoCommonDir != "" {
-		return scannerStamp{}, "authorization_changed"
-	}
-	if canonicalPath(rec.Root) != canonicalPath(root) {
-		share, reason := a.sharedRepoAccess(project, root, rec.Root)
-		if reason != "" || share == nil || !share.Shared {
+		if canonicalPath(rec.Root) != canonicalPath(root) {
 			return scannerStamp{}, "authorization_changed"
 		}
 	}

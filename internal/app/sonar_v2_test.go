@@ -693,6 +693,32 @@ func TestSonarFirstV3LegacyZeroRevisionRepoBindingAndSingleRootScope(t *testing.
 	})
 }
 
+type gitMissingRepoBackend struct {
+	*adapter.Env
+}
+
+func (b *gitMissingRepoBackend) WorktreeRepoIdentity(root string) (*core.WorktreeIdentity, string) {
+	return nil, "repo_unavailable"
+}
+
+func TestSonarFirstV3RepoGitMissingReasonContract(t *testing.T) {
+	sf := setupSonarFirst(t, nil)
+	backend := &gitMissingRepoBackend{Env: sf.f.envFor("A")}
+	a := New(backend)
+	auth := a.RunRepo("authorize", nil, "rgm_auth")
+	if auth["exit"] != 2 || !containsStr(auth["reasons"].([]string), "repo_unavailable") {
+		t.Fatalf("repo authorize missing Git reason changed: %+v", auth)
+	}
+	st := a.RunRepo("status", nil, "rgm_status")
+	if st["exit"] != 0 || st["status"] != "pass" {
+		t.Fatalf("repo status missing Git envelope changed: %+v", st)
+	}
+	cur := st["currentWorktree"].(map[string]any)
+	if cur["valid"] != false || cur["reason"] != "repo_unavailable" {
+		t.Fatalf("repo status missing Git reason changed: %+v", st)
+	}
+}
+
 func TestWorktreeRepoRevokeFaultInjectionAndSingleAuthority(t *testing.T) {
 	setup := func(t *testing.T) *sonarFirstFixture {
 		t.Helper()

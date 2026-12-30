@@ -64,6 +64,84 @@ func resolveGitPath(root, raw string) string {
 	return filepath.Clean(raw)
 }
 
+// parseCombinedWorktreeMetadata splits the single combined rev-parse output
+// only when it contains exactly the five newline-terminated records. Any
+// additional newline is ambiguous (a legal path component may itself contain
+// newlines), so callers must fall back to the independent reads instead of
+// guessing field boundaries.
+func parseCombinedWorktreeMetadata(out []byte) (inside, bare, topRaw, gitDirRaw, commonRaw string, ambiguous, ok bool) {
+	raw := strings.TrimSuffix(string(out), "\n")
+	rawLines := strings.Split(raw, "\n")
+	if len(rawLines) < 5 {
+		return "", "", "", "", "", false, false
+	}
+	if len(rawLines) > 5 {
+		return "", "", "", "", "", true, false
+	}
+	lines := make([]string, 5)
+	for i, line := range rawLines {
+		lines[i] = strings.TrimSpace(strings.TrimSuffix(line, "\r"))
+	}
+	return lines[0], lines[1], lines[2], lines[3], lines[4], false, true
+}
+
+// readLegacyWorktreeMetadata preserves the independent five-probe Git
+// contract for outputs that cannot be split unambiguously, including legal
+// Unix paths containing embedded newlines. Execution-level failures stay
+// collapsed to repo_unavailable at this inspect boundary as before.
+func readLegacyWorktreeMetadata(canonRoot string) (inside, bare, topRaw, gitDirRaw, commonRaw string, xe *XError) {
+	gitOut := func(args ...string) (string, *XError) {
+		out, code, stderr, gerr := runGit(context.Background(), canonRoot, nil, args...)
+		if gerr != nil {
+			return "", xerr("repo_unavailable", "not a git work tree")
+		}
+		if code != 0 {
+			return "", xerr("repo_unavailable", strings.TrimSpace(stderr))
+		}
+		return strings.TrimSpace(string(out)), nil
+	}
+	var err *XError
+	if inside, err = gitOut("rev-parse", "--is-inside-work-tree"); err != nil {
+		return "", "", "", "", "", err
+	}
+	if bare, err = gitOut("rev-parse", "--is-bare-repository"); err != nil {
+		return "", "", "", "", "", err
+	}
+	if topRaw, err = gitOut("rev-parse", "--show-toplevel"); err != nil {
+		return "", "", "", "", "", err
+	}
+	if gitDirRaw, err = gitOut("rev-parse", "--git-dir"); err != nil {
+		return "", "", "", "", "", err
+	}
+	if commonRaw, err = gitOut("rev-parse", "--git-common-dir"); err != nil {
+		return "", "", "", "", "", err
+	}
+	return inside, bare, topRaw, gitDirRaw, commonRaw, nil
+}
+
+func readWorktreeMetadata(canonRoot string) (inside, bare, topRaw, gitDirRaw, commonRaw string, xe *XError) {
+	out, code, stderr, gerr := runGit(context.Background(), canonRoot, nil,
+		"rev-parse", "--is-inside-work-tree", "--is-bare-repository",
+		"--show-toplevel", "--git-dir", "--git-common-dir")
+	if gerr != nil {
+		return "", "", "", "", "", xerr("repo_unavailable", "not a git work tree")
+	}
+	if code != 0 {
+		return "", "", "", "", "", xerr("repo_unavailable", strings.TrimSpace(stderr))
+	}
+	if !strings.HasSuffix(string(out), "\n") {
+		return "", "", "", "", "", xerr("repo_unavailable", "git worktree metadata incomplete")
+	}
+	inside, bare, topRaw, gitDirRaw, commonRaw, ambiguous, ok := parseCombinedWorktreeMetadata(out)
+	if ok {
+		return inside, bare, topRaw, gitDirRaw, commonRaw, nil
+	}
+	if ambiguous {
+		return readLegacyWorktreeMetadata(canonRoot)
+	}
+	return "", "", "", "", "", xerr("repo_unavailable", "git worktree metadata unavailable")
+}
+
 // inspectWorktree verifies that root is a Git worktree top-level whose
 // repository common directory carries a real filesystem identity, and that
 // linked worktrees are bidirectionally registered in Git metadata.
@@ -72,41 +150,27 @@ func inspectWorktree(root string) (*core.WorktreeIdentity, *XError) {
 	if err != nil {
 		return nil, xerr("repo_unavailable", "workspace root unreadable")
 	}
-	gitOut := func(args ...string) (string, *XError) {
-		out, code, stderr, gerr := runGit(context.Background(), canonRoot, nil, args...)
-		if gerr != nil {
-			if xe, ok := gerr.(*XError); ok {
-				return "", xe
-			}
-			return "", xerr("git_unavailable", "git unavailable")
-		}
-		if code != 0 {
-			return "", xerr("repo_unavailable", strings.TrimSpace(stderr))
-		}
-		return strings.TrimSpace(string(out)), nil
+	inside, bare, topRaw, gitDirRaw, commonRaw, xe := readWorktreeMetadata(canonRoot)
+	if xe != nil {
+		return nil, xe
 	}
-	inside, xe := gitOut("rev-parse", "--is-inside-work-tree")
-	if xe != nil || inside != "true" {
+	if inside != "true" {
 		return nil, xerr("repo_unavailable", "not a git work tree")
 	}
-	bare, xe := gitOut("rev-parse", "--is-bare-repository")
-	if xe != nil || bare != "false" {
+	if bare != "false" {
 		return nil, xerr("repo_unavailable", "bare repository has no worktree")
 	}
-	topRaw, xe := gitOut("rev-parse", "--show-toplevel")
-	if xe != nil || topRaw == "" {
+	if topRaw == "" {
 		return nil, xerr("repo_unavailable", "git top-level unavailable")
 	}
 	top, err := canonicalReal(resolveGitPath(canonRoot, topRaw))
 	if err != nil || top != canonRoot {
 		return nil, xerr("repo_unavailable", "project root is not the Git worktree top-level")
 	}
-	gitDirRaw, xe := gitOut("rev-parse", "--git-dir")
-	if xe != nil || gitDirRaw == "" {
+	if gitDirRaw == "" {
 		return nil, xerr("repo_unavailable", "git dir unavailable")
 	}
-	commonRaw, xe := gitOut("rev-parse", "--git-common-dir")
-	if xe != nil || commonRaw == "" {
+	if commonRaw == "" {
 		return nil, xerr("repo_unavailable", "git common dir unavailable")
 	}
 	gitDir, err := canonicalReal(resolveGitPath(canonRoot, gitDirRaw))
