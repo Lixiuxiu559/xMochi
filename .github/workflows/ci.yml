@@ -31,7 +31,11 @@ jobs:
       - name: Vet
         run: go vet ./...
       - name: Test
+        if: runner.os != 'Windows'
         run: go test ./... -count=1
+      - name: Test (Windows 15m timeout)
+        if: runner.os == 'Windows'
+        run: go test ./... -count=1 -timeout 15m
       - name: Check install.sh syntax
         if: runner.os != 'Windows'
         run: sh -n install.sh

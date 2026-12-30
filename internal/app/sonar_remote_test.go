@@ -1837,17 +1837,55 @@ func TestRemoteScanScannerFailuresAndStaleReport(t *testing.T) {
 
 	t.Run("scanner timeout bounded and cleanup", func(t *testing.T) {
 		reset()
-		f.setScannerConfig(remoteFixtureConfig{ScanSleepMs: 5000, NoiseMarker: markerA})
+		startedFile := filepath.Join(f.base, "scanner-timeout-started")
+		_ = os.Remove(startedFile)
+		f.setScannerConfig(remoteFixtureConfig{ScanSleepMs: 10000, ScanStartedFile: startedFile, NoiseMarker: markerA})
 		start := time.Now()
-		out := f.check("A", CheckRequest{RemoteScan: true, RemoteTimeout: 500 * time.Millisecond})
+		// Leave enough budget for loopback preflight and the scanner version
+		// probe so the deadline expires while the scan process is confirmed
+		// running, not before launch.
+		out := f.check("A", CheckRequest{RemoteScan: true, RemoteTimeout: 2 * time.Second})
 		elapsed := time.Since(start)
 		assertFailure(t, "scanner timeout", out, "scanner_timeout")
+		if containsStr(out.Reasons, "remote_timeout") || containsStr(out.RemoteRun.Reasons, "remote_timeout") {
+			t.Fatalf("scanner timeout collapsed into pre-launch remote_timeout: %+v", out)
+		}
 		assertNoTaskGate(t, "scanner timeout")
+		if _, err := os.Stat(startedFile); err != nil {
+			t.Fatalf("scanner did not enter scan before timeout: %v", err)
+		}
+		if v, s := countInvocations(); v != 1 || s != 1 {
+			t.Fatalf("scanner timeout invocation counts wrong: version=%d scan=%d", v, s)
+		}
 		if elapsed > 4*time.Second {
 			t.Fatalf("scanner timeout not bounded: %v", elapsed)
 		}
 		if matches, _ := filepath.Glob(filepath.Join(f.cache, "runs", "sonar-*")); len(matches) != 0 {
 			t.Fatalf("scanner timeout left scratch directories: %v", matches)
+		}
+	})
+
+	t.Run("remote timeout before scanner launch", func(t *testing.T) {
+		reset()
+		startedFile := filepath.Join(f.base, "scanner-pre-launch-timeout-started")
+		_ = os.Remove(startedFile)
+		f.setScannerConfig(remoteFixtureConfig{ScanSleepMs: 5000, ScanStartedFile: startedFile})
+		start := time.Now()
+		out := f.check("A", CheckRequest{RemoteScan: true, RemoteTimeout: time.Millisecond})
+		elapsed := time.Since(start)
+		assertFailure(t, "remote timeout before launch", out, "remote_timeout")
+		if containsStr(out.Reasons, "scanner_timeout") || containsStr(out.RemoteRun.Reasons, "scanner_timeout") {
+			t.Fatalf("pre-launch remote timeout must not masquerade as scanner_timeout: %+v", out)
+		}
+		assertNoTaskGate(t, "remote timeout before launch")
+		if _, err := os.Stat(startedFile); !os.IsNotExist(err) {
+			t.Fatalf("scanner started despite pre-launch remote timeout: %v", err)
+		}
+		if v, s := countInvocations(); v != 0 || s != 0 {
+			t.Fatalf("scanner ran despite pre-launch remote timeout: version=%d scan=%d", v, s)
+		}
+		if elapsed > 3*time.Second {
+			t.Fatalf("pre-launch remote timeout not bounded: %v", elapsed)
 		}
 	})
 }
@@ -2722,13 +2760,21 @@ func TestRemoteScanMarkerIsolationSuccessFailureTimeout(t *testing.T) {
 	s1.clear()
 	s2.clear()
 	clearObservationDir(t, f.scanObserveDir)
-	f.setScannerConfig(remoteFixtureConfig{ScanSleepMs: 5000, NoiseMarker: markerA})
+	startedTimeoutFile := filepath.Join(f.base, "scanner-iso-timeout-started")
+	_ = os.Remove(startedTimeoutFile)
+	f.setScannerConfig(remoteFixtureConfig{ScanSleepMs: 10000, ScanStartedFile: startedTimeoutFile, NoiseMarker: markerA})
 	start := time.Now()
-	out = f.check("A", CheckRequest{RemoteScan: true, RemoteTimeout: 450 * time.Millisecond})
+	out = f.check("A", CheckRequest{RemoteScan: true, RemoteTimeout: 2 * time.Second})
 	if out.Exit != 2 || out.RemoteRun == nil || out.RemoteRun.State != remoteKindIncomplete {
 		t.Fatalf("timeout path result wrong: %+v", out)
 	}
 	assertReasonsContain(t, out.Reasons, "scanner_timeout")
+	if containsStr(out.Reasons, "remote_timeout") || containsStr(out.RemoteRun.Reasons, "remote_timeout") {
+		t.Fatalf("timeout path collapsed into pre-launch remote_timeout: %+v", out)
+	}
+	if _, err := os.Stat(startedTimeoutFile); err != nil {
+		t.Fatalf("timeout path scanner did not enter scan: %v", err)
+	}
 	if time.Since(start) > 4*time.Second {
 		t.Fatalf("timeout path not bounded")
 	}
