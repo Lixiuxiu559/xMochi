@@ -58,7 +58,7 @@ func TestR3EmptyGoInitSkipsGofmtAndOffersSkeleton(t *testing.T) {
 	if code := a.RunInitInteractive(InitRequest{}, strings.NewReader("n\n"), &out); code != 2 {
 		t.Fatalf("empty Go decline should exit 2: %d %s", code, out.String())
 	}
-	if !strings.Contains(out.String(), "无适用 Go 格式检查") || !strings.Contains(out.String(), "仅生成可编辑骨架") {
+	if !strings.Contains(out.String(), "无适用 Go 格式检查") || !strings.Contains(out.String(), "仅生成配置模板") {
 		t.Fatalf("empty Go init must explain no applicable Go format and offer skeleton: %s", out.String())
 	}
 	if _, err := os.Stat(filepath.Join(root, ".xmochi", "project.json")); !os.IsNotExist(err) {

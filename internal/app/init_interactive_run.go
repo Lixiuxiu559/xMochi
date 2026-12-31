@@ -1,6 +1,7 @@
 package app
 
 import (
+	"bufio"
 	"bytes"
 	"fmt"
 	"io"
@@ -154,7 +155,7 @@ func (a *App) RunInitInteractive(req InitRequest, in io.Reader, out io.Writer) i
 		fmt.Fprintln(out, "canceled: 已取消；未写入任何项目或授权文件，也未执行工具。")
 		return 2
 	}
-	a.printInteractiveInitState(st, out)
+	a.printInteractiveInitStateCompact(st, out)
 	fmt.Fprint(out, "\n确认写入配置并授权执行以上检查？[y/N]（输入 s/skeleton 仅生成可编辑骨架（项目配置骨架），不授权、不执行） ")
 	choice, canceled, _ := readConfirmationChoice(in, req.Cancel)
 	if canceled {
@@ -312,27 +313,50 @@ func (a *App) RunInitInteractive(req InitRequest, in io.Reader, out io.Writer) i
 	return 0
 }
 
+func (a *App) printSkeletonInitSummary(st *interactiveInitState, out io.Writer) {
+	fmt.Fprintln(out, "xMochi init — 交互式项目接入引导")
+	fmt.Fprintf(out, "项目: %s\n", st.project)
+	fmt.Fprintf(out, "配置文件: %s (%s)\n", filepath.Join(canonicalPath(st.root), ".xmochi", "project.json"), initWriteStatus(st.cfgPres, st.writeConfig))
+	fmt.Fprintf(out, "清单汇总: %s\n", formatManifestCounts(st.plan.manifestCounts))
+	if len(st.plan.goFormatSkipped) > 0 {
+		fmt.Fprintln(out, "暂不能检查：已识别 Go 模块，但 scope 内没有 .go 文件，无适用 Go 格式检查（未生成/授权 root-gofmt）。")
+	} else {
+		fmt.Fprintln(out, "暂不能检查：当前没有可授权执行的内置检查或已配置执行入口。")
+	}
+	fmt.Fprintln(out, "仅生成配置模板：只处理上述项目配置文件，不运行工具、不授权、不上传数据；生成后仍需补齐配置并重新运行 xmochi init。")
+}
+
 func (a *App) runInteractiveSkeleton(req InitRequest, in io.Reader, out io.Writer, root, project string, st *interactiveInitState) int {
 	if initCanceled(req.Cancel) {
 		fmt.Fprintln(out, "canceled: 已取消；未写入任何项目或授权文件，也未执行工具。")
 		return 2
 	}
-	a.printInteractiveInitState(st, out)
-	if len(st.plan.goFormatSkipped) > 0 {
-		fmt.Fprintln(out, "\n说明：已识别 Go 模块，但 scope 内没有任何 .go 文件，无适用 Go 格式检查；未生成或授权 root-gofmt。")
+	a.printSkeletonInitSummary(st, out)
+	br := bufio.NewReader(in)
+	fmt.Fprint(out, "生成配置模板？[y/N]（v 查看详情） ")
+	for {
+		choice, canceled, err := readConfirmationChoiceBuffered(br, req.Cancel)
+		if canceled {
+			fmt.Fprintln(out, "canceled: 已取消；未写入任何项目或授权文件，也未执行工具。")
+			return 2
+		}
+		if err != nil {
+			fmt.Fprintln(out, "未确认（默认拒绝）：未写入任何项目或授权文件，也未执行工具。")
+			return 2
+		}
+		switch choice {
+		case "view":
+			fmt.Fprintln(out)
+			a.printInteractiveInitState(st, out)
+			fmt.Fprint(out, "\n生成配置模板？[y/N] ")
+			continue
+		case "yes", "skeleton":
+			return a.runInteractiveSkeletonCommit(req, out, root, project, st)
+		default:
+			fmt.Fprintln(out, "未确认（默认拒绝）：未写入任何项目或授权文件，也未执行工具。")
+			return 2
+		}
 	}
-	fmt.Fprintln(out, "\n当前没有可授权执行的内置受支持入口（自定义业务规则/脚本需要可编辑骨架）。")
-	fmt.Fprint(out, "是否仅生成可编辑骨架（仅写入项目配置骨架；不执行工具、不生成 trust/registry、不授权）？[y/N] ")
-	ok, canceled, _ := readConfirmation(in, req.Cancel)
-	if canceled {
-		fmt.Fprintln(out, "canceled: 已取消；未写入任何项目或授权文件，也未执行工具。")
-		return 2
-	}
-	if !ok {
-		fmt.Fprintln(out, "未确认（默认拒绝）：未写入任何项目或授权文件，也未执行工具。")
-		return 2
-	}
-	return a.runInteractiveSkeletonCommit(req, out, root, project, st)
 }
 
 func (a *App) runInteractiveSkeletonCommit(req InitRequest, out io.Writer, root, project string, st *interactiveInitState) int {
@@ -386,10 +410,13 @@ func (a *App) runInteractiveSkeletonCommit(req InitRequest, out io.Writer, root,
 		fmt.Fprintln(out, "\n说明：已识别 Go 模块，但 scope 内没有任何 .go 文件，无适用 Go 格式检查；未生成或授权 root-gofmt。")
 	}
 	if st2.writeConfig {
-		fmt.Fprintf(out, "\n已写入可编辑骨架: %s\n", filepath.Join(canonicalPath(st2.root), ".xmochi", "project.json"))
+		fmt.Fprintf(out, "\n已生成配置模板: %s\n", filepath.Join(canonicalPath(st2.root), ".xmochi", "project.json"))
 	} else {
-		fmt.Fprintln(out, "\n可编辑骨架已存在且内容一致，未改写文件。")
+		fmt.Fprintln(out, "\n配置模板已存在且内容一致，未改写文件。")
 	}
-	fmt.Fprintln(out, "尚未就绪：请补齐自定义配置/规则/脚本后重新运行 xmochi init 认可授权；未生成 trust/registry，也未执行工具。")
+	fmt.Fprintln(out, "尚未就绪：当前不能直接检查；未生成授权记录，未执行工具。")
+	fmt.Fprintln(out, "下一步：按配置示例补齐 .xmochi/project.json 的 checks（argv、report 等）及规则/脚本后，重新运行 xmochi init 审阅确认授权。")
+	fmt.Fprintln(out, "配置示例: README.md#配置上手xmochiprojectjson / README.en.md#configuration-quick-start-xmochiprojectjson")
+	fmt.Fprintln(out, "详细字段: docs/usage.md#维护者一次设置 / docs/usage.en.md#maintainer-one-time-setup")
 	return 2
 }

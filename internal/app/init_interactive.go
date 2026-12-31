@@ -633,13 +633,16 @@ func stringBool(v bool) string {
 }
 
 func readConfirmationChoice(r io.Reader, cancel <-chan struct{}) (string, bool, error) {
+	return readConfirmationChoiceBuffered(bufio.NewReader(r), cancel)
+}
+
+func readConfirmationChoiceBuffered(br *bufio.Reader, cancel <-chan struct{}) (string, bool, error) {
 	type res struct {
 		line string
 		err  error
 	}
 	ch := make(chan res, 1)
 	go func() {
-		br := bufio.NewReader(r)
 		line, err := br.ReadString('\n')
 		ch <- res{line: line, err: err}
 	}()
@@ -656,6 +659,8 @@ func readConfirmationChoice(r io.Reader, cancel <-chan struct{}) (string, bool, 
 			return "yes", false, nil
 		case "s", "skeleton", "骨架":
 			return "skeleton", false, nil
+		case "v", "view", "查看":
+			return "view", false, nil
 		default:
 			return "no", false, nil
 		}
@@ -712,7 +717,90 @@ func formatToolIdentity(ti *core.ToolIdentity) string {
 		ti.Path, ti.RealPath, ti.Mode, ti.Size, ti.ModTimeNanos, ti.Dev, ti.Ino, ti.Digest)
 }
 
+func formatManifestCounts(counts map[string]int) string {
+	if len(counts) == 0 {
+		return "未发现可识别的项目清单"
+	}
+	order := []string{
+		"pom.xml", "build.gradle", "build.gradle.kts", "package.json",
+		"go.mod", "pyproject.toml", "requirements.txt", "Cargo.toml", "composer.json",
+	}
+	parts := []string{}
+	seen := map[string]bool{}
+	for _, name := range order {
+		if counts[name] > 0 {
+			parts = append(parts, fmt.Sprintf("%s %d", name, counts[name]))
+			seen[name] = true
+		}
+	}
+	extra := []string{}
+	for name := range counts {
+		if !seen[name] && counts[name] > 0 {
+			extra = append(extra, name)
+		}
+	}
+	sort.Strings(extra)
+	for _, name := range extra {
+		parts = append(parts, fmt.Sprintf("%s %d", name, counts[name]))
+	}
+	if len(parts) == 0 {
+		return "未发现可识别的项目清单"
+	}
+	return strings.Join(parts, ", ")
+}
+
 func (a *App) printInteractiveInitState(st *interactiveInitState, out io.Writer) {
+	a.printInteractiveInitStateMode(st, out, false)
+}
+
+func (a *App) printInteractiveInitStateCompact(st *interactiveInitState, out io.Writer) {
+	a.printInteractiveInitStateMode(st, out, true)
+}
+
+type initPlanLineGroup struct {
+	kind     string
+	action   string
+	required bool
+	reason   string
+	next     string
+	items    []string
+}
+
+func writeInitPlanLines(out io.Writer, kind string, entries []core.InitChange, collapseRepeated bool) {
+	if !collapseRepeated {
+		for _, c := range entries {
+			fmt.Fprintf(out, "  %s %s/%s [%s] required=%v: %s; next: %s\n", kind, c.Module, c.ID, c.Action, c.Required, c.Reason, c.Next)
+		}
+		return
+	}
+	groups := []*initPlanLineGroup{}
+	byKey := map[string]*initPlanLineGroup{}
+	for _, c := range entries {
+		key := fmt.Sprintf("%s\x00%t\x00%s\x00%s", c.Action, c.Required, c.Reason, c.Next)
+		g := byKey[key]
+		if g == nil {
+			g = &initPlanLineGroup{kind: kind, action: c.Action, required: c.Required, reason: c.Reason, next: c.Next}
+			byKey[key] = g
+			groups = append(groups, g)
+		}
+		g.items = append(g.items, c.Module+"/"+c.ID)
+	}
+	for _, g := range groups {
+		if len(g.items) == 1 {
+			fmt.Fprintf(out, "  %s %s [%s] required=%v: %s; next: %s\n", g.kind, g.items[0], g.action, g.required, g.reason, g.next)
+			continue
+		}
+		show := g.items
+		suffix := ""
+		if len(show) > 4 {
+			show = show[:4]
+			suffix = fmt.Sprintf(" 等 %d 项", len(g.items))
+		}
+		fmt.Fprintf(out, "  %s [%s] required=%v x%d: %s; 涉及: %s%s; next: %s\n", g.kind, g.action, g.required, len(g.items), g.reason, strings.Join(show, ", "), suffix, g.next)
+	}
+}
+
+func (a *App) printInteractiveInitStateMode(st *interactiveInitState, out io.Writer, collapseRepeated bool) {
 	fmt.Fprintf(out, "xMochi init — 交互式项目接入引导\n")
 	fmt.Fprintf(out, "项目: %s\n", st.project)
 	fmt.Fprintf(out, "根目录: %s\n", canonicalPath(st.root))
@@ -728,12 +816,8 @@ func (a *App) printInteractiveInitState(st *interactiveInitState, out io.Writer)
 		fmt.Fprintf(out, "登记文件: 不需要写入\n")
 	}
 	fmt.Fprintln(out, "计划变更与缺口:")
-	for _, c := range st.plan.Changes {
-		fmt.Fprintf(out, "  change %s/%s [%s] required=%v: %s; next: %s\n", c.Module, c.ID, c.Action, c.Required, c.Reason, c.Next)
-	}
-	for _, g := range st.plan.Gaps {
-		fmt.Fprintf(out, "  gap %s/%s [%s] required=%v: %s; next: %s\n", g.Module, g.ID, g.Action, g.Required, g.Reason, g.Next)
-	}
+	writeInitPlanLines(out, "change", st.plan.Changes, collapseRepeated)
+	writeInitPlanLines(out, "gap", st.plan.Gaps, collapseRepeated)
 	if len(st.plan.Changes) == 0 && len(st.plan.Gaps) == 0 {
 		fmt.Fprintln(out, "  配置与现有内容一致，无需改写")
 	}

@@ -21,6 +21,13 @@ var ErrLockBusy = errors.New("lock busy")
 
 const (
 	fileFlagOpenReparsePoint = 0x00200000
+	fileFlagBackupSemantics  = 0x02000000
+	fileReadAttributes       = 0x00000080
+	deleteAccess             = 0x00010000
+	fileDispositionInfoEx    = 21
+	fileDispositionDelete    = 0x00000001
+	fileDispositionPosix     = 0x00000002
+	fileDispositionIgnoreRO  = 0x00000010
 	fileAttributeReparse     = 0x00000400
 	fileAttributeDirectory   = 0x00000010
 	fileAttributeNormal      = 0x00000080
@@ -51,6 +58,8 @@ var (
 	procGetSecurityDescriptor = modAdvapi32.NewProc("GetSecurityDescriptorDacl")
 	procGetSecurityOwner      = modAdvapi32.NewProc("GetSecurityDescriptorOwner")
 	procConvertSDDLToSD       = modAdvapi32.NewProc("ConvertStringSecurityDescriptorToSecurityDescriptorW")
+	procSetFileInfoByHandle   = modKernel32.NewProc("SetFileInformationByHandle")
+	procMoveFileExW           = modKernel32.NewProc("MoveFileExW")
 )
 
 // OpenReadNoFollow opens an existing regular file without following a final
@@ -69,6 +78,161 @@ func OpenReadNoFollow(path string) (*os.File, error) {
 		return nil, err
 	}
 	return os.NewFile(uintptr(h), path), nil
+}
+
+// OpenDeleteNoFollow opens an existing regular file with DELETE and read
+// access, without following a final symlink or reparse point. The returned
+// handle can be used to bind deletion to the exact file object.
+func OpenDeleteNoFollow(path string) (*os.File, error) {
+	p, err := syscall.UTF16PtrFromString(path)
+	if err != nil {
+		return nil, err
+	}
+	h, err := syscall.CreateFile(p, deleteAccess|genericRead, fileShareReadWriteDelete, nil, 3 /*OPEN_EXISTING*/, fileAttributeNormal|fileFlagOpenReparsePoint, 0)
+	if err != nil {
+		return nil, &os.PathError{Op: "open", Path: path, Err: err}
+	}
+	if err := verifyRegularHandle(h, path); err != nil {
+		syscall.CloseHandle(h)
+		return nil, err
+	}
+	return os.NewFile(uintptr(h), path), nil
+}
+
+// PreflightDeleteNoFollow verifies that the current process can open the path
+// with DELETE access without following a reparse point. It is read-only and
+// does not change the file.
+func PreflightDeleteNoFollow(path string) error {
+	p, err := syscall.UTF16PtrFromString(path)
+	if err != nil {
+		return err
+	}
+	h, err := syscall.CreateFile(p, deleteAccess, fileShareReadWriteDelete, nil, 3 /*OPEN_EXISTING*/, fileAttributeNormal|fileFlagOpenReparsePoint, 0)
+	if err != nil {
+		return &os.PathError{Op: "open", Path: path, Err: err}
+	}
+	defer syscall.CloseHandle(h)
+	return verifyRegularHandle(h, path)
+}
+
+type fileDispositionInfoExData struct {
+	Flags uint32
+}
+
+// MarkDeleteOnClose marks the exact file object behind handle for deletion
+// when its last handle (including a running image section) closes. The
+// read-only attribute is ignored without changing shared file attributes.
+func MarkDeleteOnClose(handle syscall.Handle, ignoreReadOnly bool) error {
+	flags := uint32(fileDispositionDelete | fileDispositionPosix)
+	if ignoreReadOnly {
+		flags |= fileDispositionIgnoreRO
+	}
+	info := fileDispositionInfoExData{Flags: flags}
+	r1, _, callErr := procSetFileInfoByHandle.Call(uintptr(handle), uintptr(fileDispositionInfoEx), uintptr(unsafe.Pointer(&info)), unsafe.Sizeof(info))
+	if r1 == 0 {
+		if callErr == nil || callErr == syscall.Errno(0) {
+			callErr = syscall.EINVAL
+		}
+		return callErr
+	}
+	return nil
+}
+
+// SetHandleInheritable marks a handle inheritable by child processes.
+func SetHandleInheritable(handle syscall.Handle) error {
+	return syscall.SetHandleInformation(handle, syscall.HANDLE_FLAG_INHERIT, syscall.HANDLE_FLAG_INHERIT)
+}
+
+// FileIdentityByHandle returns a stable volume/file-index identity string for
+// an open file or directory handle.
+func FileIdentityByHandle(handle syscall.Handle) string {
+	var info syscall.ByHandleFileInformation
+	if err := syscall.GetFileInformationByHandle(handle, &info); err != nil {
+		return ""
+	}
+	return fmt.Sprintf("vol:%08x:idx:%08x%08x", info.VolumeSerialNumber, info.FileIndexHigh, info.FileIndexLow)
+}
+
+// PathFileIdentity returns the volume/file-index identity of an existing path
+// without following a final reparse point. Empty string means unavailable.
+func PathFileIdentity(path string) string {
+	p, err := syscall.UTF16PtrFromString(path)
+	if err != nil {
+		return ""
+	}
+	h, err := syscall.CreateFile(p, fileReadAttributes, fileShareReadWriteDelete, nil, 3 /*OPEN_EXISTING*/, fileFlagOpenReparsePoint|fileFlagBackupSemantics, 0)
+	if err != nil {
+		return ""
+	}
+	defer syscall.CloseHandle(h)
+	return FileIdentityByHandle(h)
+}
+
+// OpenDeleteMetadataNoFollow opens an existing regular file with DELETE and
+// attribute-read access only (no read-data access), without following links.
+func OpenDeleteMetadataNoFollow(path string) (*os.File, error) {
+	p, err := syscall.UTF16PtrFromString(path)
+	if err != nil {
+		return nil, err
+	}
+	h, err := syscall.CreateFile(p, deleteAccess|fileReadAttributes, fileShareReadWriteDelete, nil, 3 /*OPEN_EXISTING*/, fileAttributeNormal|fileFlagOpenReparsePoint, 0)
+	if err != nil {
+		return nil, &os.PathError{Op: "open", Path: path, Err: err}
+	}
+	if err := verifyRegularHandle(h, path); err != nil {
+		syscall.CloseHandle(h)
+		return nil, err
+	}
+	return os.NewFile(uintptr(h), path), nil
+}
+
+// OpenDeleteDirectoryNoFollow opens an existing directory with DELETE and
+// attribute access without following a final reparse point. It does not read
+// directory children or change attributes.
+func OpenDeleteDirectoryNoFollow(path string) (*os.File, error) {
+	p, err := syscall.UTF16PtrFromString(path)
+	if err != nil {
+		return nil, err
+	}
+	h, err := syscall.CreateFile(p, deleteAccess|fileReadAttributes, fileShareReadWriteDelete, nil, 3 /*OPEN_EXISTING*/, fileAttributeNormal|fileFlagOpenReparsePoint|fileFlagBackupSemantics, 0)
+	if err != nil {
+		return nil, &os.PathError{Op: "open", Path: path, Err: err}
+	}
+	var info syscall.ByHandleFileInformation
+	if err := syscall.GetFileInformationByHandle(h, &info); err != nil {
+		syscall.CloseHandle(h)
+		return nil, err
+	}
+	if info.FileAttributes&fileAttributeDirectory == 0 {
+		syscall.CloseHandle(h)
+		return nil, &os.PathError{Op: "open", Path: path, Err: syscall.ENOTDIR}
+	}
+	if info.FileAttributes&fileAttributeReparse != 0 {
+		syscall.CloseHandle(h)
+		return nil, &os.PathError{Op: "open", Path: path, Err: syscall.ELOOP}
+	}
+	return os.NewFile(uintptr(h), path), nil
+}
+
+// MoveFileNoReplace atomically renames oldpath to newpath without replacing an
+// existing destination (MoveFileExW without MOVEFILE_REPLACE_EXISTING).
+func MoveFileNoReplace(oldpath, newpath string) error {
+	p1, err := syscall.UTF16PtrFromString(oldpath)
+	if err != nil {
+		return err
+	}
+	p2, err := syscall.UTF16PtrFromString(newpath)
+	if err != nil {
+		return err
+	}
+	r1, _, callErr := procMoveFileExW.Call(uintptr(unsafe.Pointer(p1)), uintptr(unsafe.Pointer(p2)), 0)
+	if r1 == 0 {
+		if callErr == nil || callErr == syscall.Errno(0) {
+			callErr = syscall.EINVAL
+		}
+		return &os.LinkError{Op: "rename", Old: oldpath, New: newpath, Err: callErr}
+	}
+	return nil
 }
 
 // OpenCreateExclusive creates a new regular file, failing if the path exists.

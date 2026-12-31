@@ -32,6 +32,7 @@ type initPlan struct {
 	digest          string            `json:"-"`
 	desiredBytes    []byte            `json:"-"`
 	goFormatSkipped []string          `json:"-"`
+	manifestCounts  map[string]int    `json:"-"`
 }
 
 func deepCopyConfig(c *core.Config) (*core.Config, error) {
@@ -57,6 +58,14 @@ func (a *App) buildInitPlanMode(root string, existing *core.Config, existingRaw 
 	disc, err := a.b.DiscoverModules(root)
 	if err != nil {
 		return nil, core.NewError(errCode(err), err.Error())
+	}
+	manifestCounts := map[string]int{}
+	for _, m := range disc.Modules {
+		for _, src := range m.Sources {
+			if name := filepath.Base(src); name != "" {
+				manifestCounts[name]++
+			}
+		}
 	}
 	var desired *core.Config
 	if existing != nil {
@@ -231,6 +240,7 @@ func (a *App) buildInitPlanMode(root string, existing *core.Config, existingRaw 
 		Adapter: "xmochi-init/1", Project: projectID, ExistingDigest: existingDigest,
 		DesiredDigest: core.DigestBytes(desiredBytes), Changes: changes, Gaps: gaps,
 		Desired: desired, goFormatSkipped: append([]string{}, goFormatSkipped...),
+		manifestCounts: manifestCounts,
 	}
 	pb, _ := json.Marshal(p)
 	p.digest = core.DigestBytes(pb)

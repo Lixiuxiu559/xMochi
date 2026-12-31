@@ -161,6 +161,8 @@ func run(args []string) int {
 		return runRepo(a, env, jsonMode, runID, rest)
 	case "update":
 		return runUpdate(jsonMode, runID, rest)
+	case "uninstall":
+		return runUninstall(env, jsonMode, runID, rest)
 	case "version", "--version", "-version":
 		if jsonMode {
 			outJSON(map[string]any{"schema": 1, "command": "version", "run": runID, "name": "xmochi", "version": core.Version})
@@ -381,6 +383,7 @@ Usage:
   xmochi [--json] sonar authorize ABS | unauthorize | map CHECK SONAR_METRIC_KEY UNIT | unmap CHECK
   xmochi [--json] repo authorize|revoke|status
   xmochi [--json] update
+  xmochi [--json] uninstall [--purge]
   xmochi [--json] version
 
 Examples:
@@ -390,6 +393,8 @@ Examples:
   xmochi init --recover               # explicitly recover a pending init transaction journal
   xmochi check --full                 # run trusted checks (Go format checks use gofmt -l)
   xmochi update                       # upgrade the installed release binary
+  xmochi uninstall                    # confirm, then remove only the current binary
+  xmochi uninstall --purge            # also purge known xmochi local state/cache after confirmation
 
 Run 'xmochi help <command>' or 'xmochi <command> --help' for details.
 `
@@ -476,6 +481,8 @@ Examples:
 		return "xmochi sonar list|status|trust ID ORIGIN|revoke ID|bind ID KEY|unbind\n  xmochi sonar authorize ABS | unauthorize | map CHECK SONAR_METRIC_KEY UNIT | unmap CHECK\nSee docs/usage.md for Sonar authorization boundaries.\n", true
 	case "repo":
 		return "xmochi repo authorize|revoke|status\nSee docs/usage.md for same-repository worktree authorization.\n", true
+	case "uninstall":
+		return uninstallHelp(), true
 	case "version":
 		return "xmochi [--json] version\n", true
 	default:
