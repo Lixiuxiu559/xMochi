@@ -262,7 +262,7 @@ func TestDocsLinksAnchorsExamplesAndChangelogSynced(t *testing.T) {
 			}
 		}
 	}
-	jsonRE := regexp.MustCompile("(?s)```json\n(.*?)```")
+	jsonRE := regexp.MustCompile("(?s)```json\r?\n(.*?)```")
 	var examples []map[string]any
 	for _, rel := range []string{"README.md", "README.en.md"} {
 		matches := jsonRE.FindAllStringSubmatch(docs[rel], -1)
