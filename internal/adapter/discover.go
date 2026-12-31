@@ -49,6 +49,7 @@ func moduleIDForDir(rel string) string {
 // Discover performs read-only static discovery of project modules.
 func Discover(root string) (*core.Discovery, error) {
 	disc := &core.Discovery{ExistingEntries: map[string][]string{}}
+	scan := newToolScan(root)
 	type rawMod struct {
 		dir      string
 		rel      string
@@ -56,9 +57,11 @@ func Discover(root string) (*core.Discovery, error) {
 		mod      core.DiscoveredModule
 	}
 	var found []rawMod
-	// Walk shallowly; manifests mark module roots.
+	// Walk shallowly; manifests mark module roots. The same read-only walk
+	// collects tool clue candidates without changing module discovery.
 	err := filepath.WalkDir(root, func(p string, d os.DirEntry, werr error) error {
 		if werr != nil {
+			scan.addUnreadable(p, werr)
 			return nil
 		}
 		if p == root {
@@ -70,10 +73,12 @@ func Discover(root string) (*core.Discovery, error) {
 			}
 			depth := len(strings.Split(relSlash(root, p), "/"))
 			if depth > 4 {
+				scan.addDepthLimited(p)
 				return filepath.SkipDir
 			}
 			return nil
 		}
+		scan.observeFile(p, d)
 		name := d.Name()
 		isManifest := name == "pom.xml" || name == "build.gradle" || name == "build.gradle.kts" ||
 			name == "package.json" || name == "go.mod" || name == "pyproject.toml" ||
@@ -82,6 +87,7 @@ func Discover(root string) (*core.Discovery, error) {
 		if !isManifest {
 			return nil
 		}
+		scan.addManifest(p, name)
 		dir := filepath.Dir(p)
 		rel := relSlash(root, dir)
 		// Avoid duplicate module for same dir (prefer primary manifest).
@@ -157,6 +163,7 @@ func Discover(root string) (*core.Discovery, error) {
 			Next: "在项目根提供构建/依赖清单，或手工创建 .xmochi/project.json",
 		})
 	}
+	disc.ToolHints = buildToolHints(root, scan, disc.Modules)
 	return disc, nil
 }
 

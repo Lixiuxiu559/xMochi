@@ -274,6 +274,10 @@ type InitOutput struct {
 	Gaps       []InitChange `json:"gaps"`
 	Applied    bool         `json:"applied"`
 	Recovered  bool         `json:"recovered,omitempty"`
+	// ToolHints carries internal, read-only tool discovery clues for human
+	// rendering by the CLI. It is excluded from the public JSON contract and
+	// planDigest and never authorizes or executes anything.
+	ToolHints []ToolHint `json:"-"`
 }
 
 // PublicError is the minimal output for parse/usage errors.
@@ -433,6 +437,65 @@ type Discovery struct {
 	Modules         []DiscoveredModule
 	ExistingEntries map[string][]string
 	Warnings        []InitChange
+	// ToolHints contains read-only Checkstyle/ESLint discovery clues. It is
+	// metadata only and never changes modules, checks, plan digests or gaps.
+	ToolHints []ToolHint
+}
+
+// Read-only tool hint status values. They are additive metadata for init
+// preview/interactive output and never block or authorize execution.
+const (
+	ToolHintStatusDeclaredOnly  = "declared_only"
+	ToolHintStatusEntryFound    = "entry_found"
+	ToolHintStatusNotFound      = "not_found"
+	ToolHintStatusIndeterminate = "indeterminate"
+)
+
+const (
+	ToolHintSourceProjectLocal = "project_local"
+	ToolHintSourcePath         = "path"
+)
+
+// ToolHintClue is one read-only declaration/config clue path.
+type ToolHintClue struct {
+	Path    string   `json:"path"`
+	Kind    string   `json:"kind"`
+	Detail  string   `json:"detail,omitempty"`
+	Modules []string `json:"modules,omitempty"`
+	Shared  bool     `json:"shared,omitempty"`
+}
+
+// ToolHintEntry is one read-only executable/wrapper entry clue. Entries are
+// never executed or authorized by discovery.
+type ToolHintEntry struct {
+	Path               string   `json:"path"`
+	Kind               string   `json:"kind"`
+	Source             string   `json:"source"`
+	Detail             string   `json:"detail,omitempty"`
+	Modules            []string `json:"modules,omitempty"`
+	Shared             bool     `json:"shared,omitempty"`
+	Executable         bool     `json:"executable"`
+	Symlink            bool     `json:"symlink,omitempty"`
+	IgnoredDir         bool     `json:"ignoredDir,omitempty"`
+	SnapshotGuaranteed *bool    `json:"snapshotGuaranteed,omitempty"`
+	OnlyWrapper        bool     `json:"onlyWrapper,omitempty"`
+	NeedsAuthorization bool     `json:"needsAuthorization"`
+}
+
+// ToolHint aggregates read-only clues for one tool.
+type ToolHint struct {
+	Tool            string          `json:"tool"`
+	Label           string          `json:"label"`
+	Status          string          `json:"status"`
+	ReadOnly        bool            `json:"readOnly"`
+	Source          string          `json:"source,omitempty"`
+	Summary         string          `json:"summary"`
+	Next            string          `json:"next"`
+	ModuleCount     int             `json:"moduleCount"`
+	SharedClueCount int             `json:"sharedClueCount"`
+	Declarations    []ToolHintClue  `json:"declarations,omitempty"`
+	Entries         []ToolHintEntry `json:"entries,omitempty"`
+	Limitations     []string        `json:"limitations,omitempty"`
 }
 
 // ---- persisted run plan -------------------------------------------------

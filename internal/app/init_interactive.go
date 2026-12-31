@@ -824,6 +824,15 @@ func (a *App) printInteractiveInitStateMode(st *interactiveInitState, out io.Wri
 	for _, mod := range st.plan.goFormatSkipped {
 		fmt.Fprintf(out, "  Go 格式检查: 模块 %s 的 scope 内没有 .go 文件，无适用 Go 格式检查；未生成 root-gofmt（不授权、不执行）\n", mod)
 	}
+	if collapseRepeated {
+		if line := ToolHintCompactLine(st.plan.toolHints); line != "" {
+			fmt.Fprintln(out, line)
+		}
+	} else {
+		for _, line := range ToolHintDetailLines(st.plan.toolHints) {
+			fmt.Fprintln(out, line)
+		}
+	}
 	if st.desiredTrust != nil {
 		others := []string{}
 		for p := range st.desiredTrust.Projects {

@@ -415,6 +415,9 @@ paths), asks for explicit confirmation (default No), and then writes
 Ctrl-C or any answer other than y/yes writes nothing and runs no tool.
 Go projects get an executable Go format check using gofmt -l (only .go files;
 not tests or coverage). Existing checks and authorization entries are preserved.
+Relevant Java/JS projects also get read-only Checkstyle/ESLint clues (status,
+evidence, project-local/PATH source, scope limits, next steps); clues never
+execute tools, install anything, authorize, or change planDigest/apply.
 
 Non-interactive, --json and --preview keep the existing read-only preview.
 --apply DIGEST writes only .xmochi/project.json; it never writes trust/registry
@@ -513,6 +516,9 @@ func renderInit(o core.InitOutput) string {
 	}
 	if len(o.Reasons) > 0 {
 		fmt.Fprintf(&b, "reasons: %s\n", strings.Join(o.Reasons, ", "))
+	}
+	for _, line := range app.ToolHintDetailLines(o.ToolHints) {
+		fmt.Fprintln(&b, line)
 	}
 	for _, c := range o.Changes {
 		fmt.Fprintf(&b, "change %s/%s [%s] required=%v: %s; next: %s\n", c.Module, c.ID, c.Action, c.Required, c.Reason, c.Next)

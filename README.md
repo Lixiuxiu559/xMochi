@@ -37,7 +37,7 @@ powershell -c "irm https://raw.githubusercontent.com/Lixiuxiu559/xMochi/main/ins
 | 检查内容 | 由谁提供 / 报告 | 如何启用与边界 |
 | --- | --- | --- |
 | Go 格式（`gofmt -l`） | 内置 `gofmt-v1` 适配器（`gofmt@1`） | 项目识别为 Go 模块、`scope` 内有 `.go` 文件且本机 `PATH` 有 `gofmt` 时，交互 `xmochi init` 会生成 `root-gofmt` 并请求授权；只检查 `.go` 文件，不代替测试或覆盖率。没有 `.go` 文件时不生成该检查，只提供可编辑骨架；缺少 `gofmt` 不会自动安装。 |
-| 项目规则、Lint、测试、覆盖率 | 项目工具/脚本，输出 `json-v1` 报告 | 在 `.xmochi/project.json` 的 `checks[]` 配置 `argv`、`report:"json-v1"`、`scope`、`required`、`tests`、`findingExits` 等；规则/脚本依赖可声明 `source`、`inputs`；测试计数由报告 `tests` 提供，指标由 `metrics` 配置/报告提供，产物用 `attachments` 声明；不会自动运行未配置的命令，也不会自动发现工具或生成测试/覆盖率。 |
+| 项目规则、Lint、测试、覆盖率 | 项目工具/脚本，输出 `json-v1` 报告 | 在 `.xmochi/project.json` 的 `checks[]` 配置 `argv`、`report:"json-v1"`、`scope`、`required`、`tests`、`findingExits` 等；规则/脚本依赖可声明 `source`、`inputs`；测试计数由报告 `tests` 提供，指标由 `metrics` 配置/报告提供，产物用 `attachments` 声明；不会自动运行未配置的命令，也不会自动生成测试/覆盖率。`xmochi init` 仅为 Checkstyle/ESLint 提供只读线索，不生成检查、不执行工具、不安装、不写授权。 |
 | SonarQube | 可选外部集成：SonarScanner、受信服务/绑定、本机凭据文件与单独授权 | 先 `sonar trust ID ORIGIN`、`sonar bind ID KEY`，放入仅所有者可读的受保护凭据文件；再按需 `sonar authorize /abs/sonar-scanner` 允许普通 `check` 在每次符合条件的运行时自动上传（每次符合条件的运行至多一次），或 `check --remote-scan --scanner /abs/sonar-scanner` 显式扫描。上传后按 CE 任务与质量门禁回读；未信任、未授权或凭据无效时不会上传。详见 [Sonar 接入](docs/usage.md#sonar-接入)。 |
 
 完整配置字段与 `json-v1` 报告格式见[配置字段](docs/usage.md#xmochiprojectjson-主要字段)。

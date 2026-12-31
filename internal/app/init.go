@@ -33,6 +33,9 @@ type initPlan struct {
 	desiredBytes    []byte            `json:"-"`
 	goFormatSkipped []string          `json:"-"`
 	manifestCounts  map[string]int    `json:"-"`
+	// toolHints is read-only discovery metadata only; it is excluded from the
+	// init plan JSON and planDigest and never changes plan/apply semantics.
+	toolHints []core.ToolHint `json:"-"`
 }
 
 func deepCopyConfig(c *core.Config) (*core.Config, error) {
@@ -240,7 +243,7 @@ func (a *App) buildInitPlanMode(root string, existing *core.Config, existingRaw 
 		Adapter: "xmochi-init/1", Project: projectID, ExistingDigest: existingDigest,
 		DesiredDigest: core.DigestBytes(desiredBytes), Changes: changes, Gaps: gaps,
 		Desired: desired, goFormatSkipped: append([]string{}, goFormatSkipped...),
-		manifestCounts: manifestCounts,
+		manifestCounts: manifestCounts, toolHints: append([]core.ToolHint(nil), disc.ToolHints...),
 	}
 	pb, _ := json.Marshal(p)
 	p.digest = core.DigestBytes(pb)
@@ -501,6 +504,7 @@ func (a *App) RunInit(req InitRequest) core.InitOutput {
 			out.Reasons = []string{xe.Code}
 			return out
 		}
+		out.ToolHints = plan.toolHints
 		if plan.digest != req.ApplyDigest {
 			out.PlanDigest = ptrStr(plan.digest)
 			out.Changes = plan.Changes
@@ -544,6 +548,7 @@ func (a *App) RunInit(req InitRequest) core.InitOutput {
 		out.Reasons = []string{xe.Code}
 		return out
 	}
+	out.ToolHints = plan.toolHints
 	out.PlanDigest = ptrStr(plan.digest)
 	out.Changes = plan.Changes
 	out.Gaps = plan.Gaps

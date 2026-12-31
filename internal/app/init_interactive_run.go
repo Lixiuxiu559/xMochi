@@ -318,6 +318,9 @@ func (a *App) printSkeletonInitSummary(st *interactiveInitState, out io.Writer) 
 	fmt.Fprintf(out, "项目: %s\n", st.project)
 	fmt.Fprintf(out, "配置文件: %s (%s)\n", filepath.Join(canonicalPath(st.root), ".xmochi", "project.json"), initWriteStatus(st.cfgPres, st.writeConfig))
 	fmt.Fprintf(out, "清单汇总: %s\n", formatManifestCounts(st.plan.manifestCounts))
+	if line := ToolHintCompactLine(st.plan.toolHints); line != "" {
+		fmt.Fprintln(out, line)
+	}
 	if len(st.plan.goFormatSkipped) > 0 {
 		fmt.Fprintln(out, "暂不能检查：已识别 Go 模块，但 scope 内没有 .go 文件，无适用 Go 格式检查（未生成/授权 root-gofmt）。")
 	} else {
