@@ -4,6 +4,14 @@
 # Local xMochi project state and configuration
 .xmochi/
 
+# Keep only the shipped skill example project config and adapter tracked.
+!skills/xmochi/examples/shellcheck/.xmochi/
+skills/xmochi/examples/shellcheck/.xmochi/*
+!skills/xmochi/examples/shellcheck/.xmochi/project.json
+!skills/xmochi/examples/shellcheck/.xmochi/adapters/
+skills/xmochi/examples/shellcheck/.xmochi/adapters/*
+!skills/xmochi/examples/shellcheck/.xmochi/adapters/shellcheck_json.py
+
 # Build outputs
 /xmochi
 /xmochi.exe

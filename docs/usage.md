@@ -477,6 +477,33 @@ xmochi repo revoke
 - Go 格式检查依赖宿主 `PATH` 中可执行的 `gofmt`（Go 工具链）；不会自动安装或联网。它只检查 Go 文件格式，不代表测试通过或覆盖率；其他语言/测试/覆盖率仍通过既有 `json-v1` 检查或手工配置。
 - 其他构建目标（`darwin/amd64`、`linux/arm64`、`windows/arm64`）由发布流程构建并校验归档/校验和/内嵌版本；本次未在对应平台原生运行。Windows 的只读备份清理、凭据 ACL、路径/重解析点与作业对象等行为不在 quickstart 覆盖范围，请以 Windows 实际输出和 CI/边界测试为准；遇到问题请按 [CONTRIBUTING.md](../CONTRIBUTING.md) 提交最小脱敏信息。
 
+## Agent Skill
+
+仓库在 `skills/xmochi/` 提供官方 Agent Skill（入口 [`skills/xmochi/SKILL.md`](../skills/xmochi/SKILL.md)，按需引用 `references/`，最小适配示例在 [`examples/shellcheck/`](../skills/xmochi/examples/shellcheck/README.md)）。它独立于其他项目，不附带自动安装脚本；使用前请先按[安装、升级与卸载](#安装升级与卸载)安装 `xmochi` CLI。
+
+### 安装到 Agent
+
+将完整的 `skills/xmochi/` 目录复制或符号链接到目标位置，保持文件名与 `SKILL.md` 不变（请自行复制或创建链接；首版没有自动安装命令）：
+
+| Agent | 项目级位置 | 用户级位置 | 附加方式与说明 |
+| --- | --- | --- | --- |
+| Pi | `.agents/skills/xmochi/` 或 `.pi/skills/xmochi/` | `~/.agents/skills/xmochi/` 或 `~/.pi/agent/skills/xmochi/` | 也可用 `pi --skill <skills/xmochi 路径>` 显式加载。Pi 1.12.0 的隔离加载器已验证可发现；项目 `.agents/skills` 从当前目录向上查找至仓库根。 |
+| Codex CLI | 仓库内 `.agents/skills/xmochi/`（从当前目录向上查找至仓库根） | `$HOME/.agents/skills/xmochi/` | Codex CLI 0.180.0 已验证项目发现并列出技能；默认列表可能只显示名称，必要时用 `$xmochi` 显式指定。 |
+| Claude Code | `.claude/skills/xmochi/` | `~/.claude/skills/xmochi/` | 支持将技能目录做成符号链接；Claude Code 2.1.358 的启动加载日志已验证项目技能被发现。其官方文档未把 `.agents/skills` 列为加载位置，因此不要用该路径代替 `.claude/skills`。 |
+
+以上加载验证仅在 macOS arm64、上述版本的隔离加载环境完成；不同宿主/版本的技能发现、选择与自动触发行为可能不同，本版不宣称所有宿主都会自动触发，真实模型对话中的自动触发、其他版本/宿主和 Windows/Linux 未验证。目录须整体复制或链接（包含 `references/` 与 `examples/`）；未自动加载时请使用宿主的显式技能入口。
+
+### 调用与行为
+
+加载后，直接对 Agent 说“帮我接入 xMochi”。Skill 会：
+
+1. **先只读静态盘点整仓**：已有 lint/format/test/coverage 规则、构建/测试命令、CI、脚本与忽略目录，带相对路径证据与真实覆盖边界，汇总为“可复用 / 需最小适配 / 缺失 / 建议”；此阶段不运行项目命令、不写文件。
+2. **等待你明确批准**后再增量编写 `.xmochi/project.json` 和最少适配脚本，不覆盖既有配置，不默认改 CI、阈值或业务代码，不安装依赖。
+3. 由你在真实终端运行 `xmochi init` 审阅。纯配置模板场景首屏给摘要和提示 `生成配置模板？[y/N]（v 查看详情）`：`v`/`view`/`查看` 仅展示完整计划、不确认不写入，`y`/`yes`（及旧别名 `s`/`skeleton`）只生成配置模板，不授权、不探测、不运行工具，生成后提示“尚未就绪”，需补齐配置后重新运行 `init` 审阅授权。存在可授权检查或混合计划时仍逐项审阅，只有完整一行 `y`/`yes` 才写入/更新配置与信任登记并按需探测；Agent 不代你输入确认、不手改 trust/registry；探测与正式检查分开对待。
+4. 用 `xmochi --json check --full` 与复检验证实际执行/复用、`expected`/`covered`、测试与覆盖率证据及缺口；发现活动 Sonar 自动上传授权或无法确认时会暂停并报告，不上传、不读取凭据。
+
+最小适配示例及实测说明见 [`skills/xmochi/examples/shellcheck/README.md`](../skills/xmochi/examples/shellcheck/README.md)。
+
 ## 相关文档
 
 - [README（简体中文）](../README.md) / [README (English)](../README.en.md)

@@ -477,6 +477,33 @@ Facts verifiable from the public repository:
 - Go format checks rely on an executable `gofmt` on the host `PATH` (Go toolchain); nothing is auto-installed or downloaded. It checks only Go formatting and does not claim tests or coverage; other languages/test/coverage checks still use existing `json-v1` checks or manual configuration.
 - Other build targets (`darwin/amd64`, `linux/arm64`, `windows/arm64`) are built and verified for archive/checksum/embedded version by the release flow; this update did not run them natively. Windows behaviors such as read-only backup cleanup, credential ACLs, paths/reparse points, and Job Objects are outside quickstart coverage; check actual Windows output and CI/boundary tests; report issues with minimal redacted information per [CONTRIBUTING.md](../CONTRIBUTING.md).
 
+## Agent Skill
+
+This repository ships an official Agent Skill at `skills/xmochi/` (entry [`skills/xmochi/SKILL.md`](../skills/xmochi/SKILL.md), on-demand references in `references/`, minimal adapter example in [`examples/shellcheck/`](../skills/xmochi/examples/shellcheck/README.md)). It is independent of other projects and ships no automatic installer; install the `xmochi` CLI first as described in [Installation, upgrades, and uninstall](#installation-upgrades-and-uninstall).
+
+### Install for an Agent
+
+Copy or symlink the complete `skills/xmochi/` directory to the target location, keeping the skill directory name and `SKILL.md` intact (copy or create the link yourself; the first version provides no automatic installation command):
+
+| Agent | Project location | User location | Notes |
+| --- | --- | --- | --- |
+| Pi | `.agents/skills/xmochi/` or `.pi/skills/xmochi/` | `~/.agents/skills/xmochi/` or `~/.pi/agent/skills/xmochi/` | Alternatively load explicitly with `pi --skill <path to skills/xmochi>`. The Pi 1.12.0 isolated loader was verified to discover it; project `.agents/skills` is searched upward to the repository root. |
+| Codex CLI | Repository `.agents/skills/xmochi/` (searched from the current directory up to the repository root) | `$HOME/.agents/skills/xmochi/` | Codex CLI 0.180.0 was verified to discover and list the project skill. The default list may show only names; use `$xmochi` explicitly if needed. |
+| Claude Code | `.claude/skills/xmochi/` | `~/.claude/skills/xmochi/` | Symlinked skill directories are supported. A Claude Code 2.1.358 startup loader log was verified to discover the project skill. Claude Code's documentation does not list `.agents/skills` as a loading location, so do not use that path instead of `.claude/skills`. |
+
+Loading was verified only in isolated loaders on macOS arm64 with the versions above; skill discovery, selection, and automatic triggering may differ across hosts and versions, and this version does not claim that all hosts trigger automatically; automatic triggering in real model conversations, other host versions, and Windows/Linux were not verified. Copy or link the whole directory (including `references/` and `examples/`); if not loaded automatically, use the host's explicit skill entry point.
+
+### Invocation and behavior
+
+Once loaded, ask your agent “帮我接入 xMochi” (or “help me integrate xMochi”). The Skill will:
+
+1. **Statically inventory the whole repository first**: existing lint/format/test/coverage rules, build/test commands, CI, scripts, and ignored directories, with relative-path evidence and actual coverage boundaries, summarized as “reusable / needs minimal adapter / missing / recommendations”. This phase runs no project commands and writes no files.
+2. **Wait for your explicit approval**, then incrementally write `.xmochi/project.json` and minimal adapter scripts without overwriting existing configuration, changing CI, thresholds, or business code by default, or installing dependencies.
+3. Have you run `xmochi init` in a real terminal to review. For a pure config-template plan the first screen shows a summary and the prompt `生成配置模板？[y/N]（v 查看详情）`: `v`/`view`/`查看` only displays the full plan without confirming or writing, and `y`/`yes` (or legacy aliases `s`/`skeleton`) only generates a config template without authorization, probing, or running tools; it then reports “not ready”, and you must complete the configuration and rerun `init` to review authorization. With authorizable checks or mixed plans, the detailed review still applies and only a complete `y`/`yes` line writes/updates configuration and trust registration and probes as needed; the agent does not type confirmation for you or hand-edit trust/registry, and any probe is kept separate from the formal check.
+4. Verify actual execution/reuse, `expected`/`covered`, test and coverage evidence, and gaps using `xmochi --json check --full` and rechecks; if an active Sonar auto-upload authorization is found or cannot be ruled out, it pauses and reports instead of uploading or reading credentials.
+
+See [`skills/xmochi/examples/shellcheck/README.md`](../skills/xmochi/examples/shellcheck/README.md) for the minimal adapter example and measured results.
+
 ## Related documents
 
 - [README (English)](../README.en.md) / [README（简体中文）](../README.md)

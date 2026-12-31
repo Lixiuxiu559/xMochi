@@ -109,6 +109,12 @@ xmochi check         # daily incremental checks
 
 If `xmochi init` only generates a skeleton (for example, the project has no authorizable built-in check, or you choose `s`/`skeleton`), it authorizes no checks and exits `2` as incomplete; you cannot check directly yet. Fill in `argv`, `report`, and rule/input details, rerun `xmochi init` to review and confirm, then run `xmochi check --full`. See [Maintainer one-time setup](docs/usage.en.md#maintainer-one-time-setup) for more fields, the `json-v1` report contract, trust policy, and Sonar configuration.
 
+## Agent Skill
+
+This repository ships an official Agent Skill. Ask your agent “帮我接入 xMochi” (or “help me integrate xMochi”): it first performs a read-only inventory of the project's existing rules, build/test/coverage setup, CI, and scripts, then summarizes what is reusable, what needs a minimal adapter, what is missing, and recommendations. Only after your approval does it incrementally create `.xmochi/project.json` and minimal adapter scripts. You still review and confirm authorization by running `xmochi init` in a real terminal: the pure config-template summary and detail view (`v`/`view`/`查看`) or config-template generation are not authorization confirmation (`y` only writes a template without authorization or probing); with authorizable checks, only a complete `y`/`yes` line registers trust and probes as needed. The agent then verifies actual execution and coverage with `xmochi check --full` and rechecks. It does not auto-install tools, change CI/thresholds/business code by default, bypass CLI confirmation, upload data, or read credentials.
+
+See the [Usage guide](docs/usage.en.md#agent-skill) for detailed installation, host loading paths, and usage instructions.
+
 ## Documentation and community
 
 [Usage guide](docs/usage.en.md) · [Contributing](CONTRIBUTING.md) · [Code of Conduct](CODE_OF_CONDUCT.md) · [Security reporting](SECURITY.md) · [Changelog](CHANGELOG.md) · [Releases](https://github.com/Lixiuxiu559/xMochi/releases) · [MIT License](LICENSE)

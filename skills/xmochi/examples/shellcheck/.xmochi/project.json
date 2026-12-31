@@ -1,0 +1,22 @@
+{
+  "schema": 1,
+  "project": "shellcheck-demo",
+  "target": null,
+  "modules": [{"id": "root", "root": ".", "dependsOn": []}],
+  "checks": [{
+    "id": "shellcheck",
+    "module": "root",
+    "analysis": "Shell",
+    "rule": "shellcheck",
+    "version": "1",
+    "required": true,
+    "scope": ["scripts"],
+    "argv": ["python3", ".xmochi/adapters/shellcheck_json.py", "scripts"],
+    "inputs": [".xmochi/adapters/shellcheck_json.py"],
+    "report": "json-v1",
+    "tests": false,
+    "findingExits": [1],
+    "severity": "error",
+    "timeoutSeconds": 60
+  }]
+}

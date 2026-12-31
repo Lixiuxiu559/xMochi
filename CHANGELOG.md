@@ -26,6 +26,7 @@ Notable changes to xMochi. Dates are formal GitHub Release publication dates (UT
 
 ### Documentation
 
+- Added the official Agent Skill at `skills/xmochi/` (`SKILL.md`, on-demand references, and a runnable ShellCheck `json-v1` adapter example under `examples/shellcheck/`), short bilingual README entries, and `Agent Skill` installation/usage sections in `docs/usage.md` and `docs/usage.en.md`; the guide documents read-only first-answer standards, manual authorization and upload boundaries, current init template summary/detail-view versus authorization behavior, host loading locations, and explicit auto-trigger caveats.
 - Rewrote `README.md` and `README.en.md` for current formal Releases, with two first-use paths, isolated example scripts, `init`/`check` status semantics, authorization recovery, and discoverable Sonar/worktree sections.
 - Added `docs/usage.md` and `docs/usage.en.md` as the detailed reference, plus `CONTRIBUTING.md`, `CODE_OF_CONDUCT.md`, `SECURITY.md`, `CHANGELOG.md`, issue forms, and a pull request template.
 - Added `examples/quickstart.sh` and `examples/quickstart.ps1` as isolated, self-cleaning local demo scripts.

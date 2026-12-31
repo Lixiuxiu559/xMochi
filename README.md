@@ -109,6 +109,12 @@ xmochi check         # 日常增量检查
 
 如果 `xmochi init` 只生成骨架（例如项目没有可授权的内置检查，或你选择 `s`/`skeleton`），它不会授权任何检查，并以未完成退出 `2`；此时不能直接检查。补齐 `argv`、`report` 和规则/输入后，重新运行 `xmochi init` 审阅确认，再运行 `xmochi check --full`。更多字段、`json-v1` 报告结构、信任策略和 Sonar 配置见[维护者一次设置](docs/usage.md#维护者一次设置)。
 
+## Agent Skill
+
+仓库提供官方 Agent Skill。对 Agent 说“帮我接入 xMochi”即可：它会先只读盘点项目已有规则、构建/测试/覆盖率、CI 和脚本，汇总可复用、需最小适配、缺失和建议；经你确认后才增量生成 `.xmochi/project.json` 和最小适配脚本。授权仍由你在真实终端运行 `xmochi init` 审阅确认：纯配置模板的摘要与 `v`/`view`/`查看` 查看详情、生成配置模板均不等于授权确认（`y` 仅写模板时不授权不探测），存在可授权检查时完整输入 `y`/`yes` 才登记信任并按需探测；随后由 `xmochi check --full` 与复检验证实际执行和覆盖。Skill 不自动安装工具、不默认改 CI/阈值/业务代码、不绕过 CLI 确认，也不上传或读取凭据。
+
+详细安装、宿主加载路径与使用说明见[使用指南](docs/usage.md#agent-skill)。
+
 ## 文档与社区
 
 [使用指南](docs/usage.md) · [贡献指南](CONTRIBUTING.md) · [行为准则](CODE_OF_CONDUCT.md) · [安全报告](SECURITY.md) · [变更记录](CHANGELOG.md) · [Releases](https://github.com/Lixiuxiu559/xMochi/releases) · [MIT 许可证](LICENSE)
